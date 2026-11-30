@@ -19,6 +19,17 @@ between environments:
 - `opsctl guide` says where this environment's telemetry is (indices, field names,
   services) and how to filter it. **Read it before you query.**
 
+### Contexts
+
+One operations API can serve several environments, called contexts. `opsctl contexts`
+lists them. Runbooks write their commands as `opsctl --context <name> <verb> ...`: keep
+the `--context` exactly as written. Pass it to `--help` and `guide` too
+(`opsctl --context <name> guide`), because without it they can only show the generic
+verbs while several contexts run. If a command was given to you without `--context`,
+`opsctl` works the context out from the command. If it reports that more than one
+context fits, find the runbook and use its context. Never retry a command in a different
+context to make it succeed.
+
 ## Change procedure
 
 1. **Read the recommendation and its runbook.** Take the remediation commands exactly as
@@ -40,7 +51,7 @@ between environments:
    values. Compare the window after the change with the window before it, and find your
    change in the audit trail by its `change.id`. If the signals have not recovered after
    the transition time, report that. Do not apply more changes than the runbook lists.
-5. **Report** what changed (each command and its change id), when it was applied, and
+5. **Report** what changed (each command, its change id and context), when it was applied, and
    the telemetry that confirms recovery, or the telemetry that shows it has not recovered.
 
 ## Querying telemetry

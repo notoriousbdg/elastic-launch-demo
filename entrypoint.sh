@@ -239,6 +239,8 @@ node <<'JS'
     'Its verbs come from the running scenario (`opsctl --help`); `opsctl guide` says where the',
     'telemetry is. Change procedure: **plan** (`opsctl plan <verb> ...`) -> **apply** (record each',
     'change id) -> **verify** recovery in telemetry, allowing for the transition time the runbook states.',
+    'When several environments run, keep the `--context <name>` that runbook commands carry',
+    '(`opsctl contexts` lists them; pass it to `opsctl --help` and `opsctl guide` too).',
     '',
     '## Dashboards',
     '',

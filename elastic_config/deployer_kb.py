@@ -75,11 +75,32 @@ def _scope_fact(scope: Any, profile: dict[str, Any] | None = None) -> str:
     return f"- Scope: {', '.join(parts)}. {note}\n"
 
 
-def _remediation_fact(ch_data: dict[str, Any]) -> str:
+def _with_context(command: str, context: str | None) -> str:
+    """``opsctl <verb> ...`` -> ``opsctl --context <context> <verb> ...`` on every command line.
+
+    Several deployments can share one Kibana (and its Wiki), so a runbook names the
+    context its commands belong to. Continuation lines and comments are left alone.
+    """
+    if not context:
+        return command
+    out = []
+    prev_continues = False
+    for line in command.splitlines():
+        stripped = line.lstrip()
+        if not prev_continues and stripped.startswith("opsctl ") and "--context" not in stripped.split():
+            indent = line[: len(line) - len(stripped)]
+            line = f"{indent}opsctl --context {context} {stripped[len('opsctl '):]}"
+        prev_continues = line.rstrip().endswith("\\")
+        out.append(line)
+    return "\n".join(out)
+
+
+def _remediation_fact(ch_data: dict[str, Any], context: str | None = None) -> str:
     """Remediation fact: the opsctl command(s) as a code block, else the action name."""
-    command = str(ch_data.get("remediation_command") or "").strip()
+    rc = ch_data.get("remediation_command") or ""
+    command = ("\n".join(str(c) for c in rc) if isinstance(rc, list) else str(rc)).strip()
     if command:
-        return f"- Remediation: run\n\n```\n{command}\n```\n"
+        return f"- Remediation: run\n\n```\n{_with_context(command, context)}\n```\n"
     action = ch_data.get("remediation_action", "remediate")
     return f"- Remediation: run the `{action}` action."
 
@@ -465,7 +486,7 @@ class KbMixin:
         ).strip()
         profile = ops_profile.profile_for(self.scenario)
         scope_fact = _scope_fact(ch_data.get("fault_scope"), profile)
-        remediation_fact = _remediation_fact(ch_data)
+        remediation_fact = _remediation_fact(ch_data, getattr(self.scenario, "scenario_id", None))
         recovery_fact = _recovery_fact(ch_data, profile)
         owner_section = _owner_section(ch_data)
         if owner_section:

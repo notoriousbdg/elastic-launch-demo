@@ -7,6 +7,8 @@ events, dashboard, alerting) to an Elastic Cloud environment.
 from __future__ import annotations
 
 import logging
+import time
+from contextlib import contextmanager
 from typing import Any
 
 import httpx
@@ -158,40 +160,69 @@ class ScenarioDeployer(
 
     def deploy_all(self, callback: ProgressCallback | None = None, on_otlp_ready=None) -> DeployProgress:
         """Run the full deployment pipeline.  Returns progress summary."""
+        # Three phases (#5161); StepIdx lists the same order. The Instruqt track opens
+        # a challenge as soon as the phase it needs is done (progress.phases).
         self.progress = DeployProgress(steps=[
+            # Phase A, "dashboard"
             DeployStep("Connectivity check"),           # 0
             DeployStep("Derive Elasticsearch URL"),     # 1
             DeployStep("Derive OTLP endpoint"),         # 2
             DeployStep("Clean up old artifacts"),       # 3
             DeployStep("Configure platform settings"),  # 4
-            DeployStep("Generate APM rollup data"),     # 5
-            DeployStep("Deploy workflows", items_total=5),  # 6
-            DeployStep("Index knowledge base", items_total=20),  # 7
-            DeployStep("Deploy AI agent tools", items_total=7),  # 8
-            DeployStep("Create AI agent"),              # 9
-            DeployStep("Create scenario stream"),       # 10
-            DeployStep("Generate knowledge indicators"),  # 11
-            DeployStep("Create significant events", items_total=20),  # 12
-            DeployStep("Create data views", items_total=6),  # 13
-            DeployStep("Import Kibana dashboards"),   # 14
-            DeployStep("Create alert rules", items_total=20),  # 15
-            DeployStep("Backfill raw ECS access logs"), # 16
-            DeployStep("Enable APM anomaly detection"), # 17
+            DeployStep("Create scenario stream"),       # 5
+            DeployStep("Create data views", items_total=6),  # 6
+            DeployStep("Import Kibana dashboards"),     # 7
+            # Phase B, "investigation"
+            DeployStep("Deploy workflows", items_total=5),  # 8
+            DeployStep("Index knowledge base", items_total=20),  # 9
+            DeployStep("Deploy AI agent tools", items_total=7),  # 10
+            DeployStep("Create AI agent"),              # 11
+            DeployStep("Generate knowledge indicators"),  # 12
+            DeployStep("Create significant events", items_total=20),  # 13
+            DeployStep("Create alert rules", items_total=20),  # 14
+            # Phase C
+            DeployStep("Generate APM rollup data"),     # 15
+            DeployStep("Enable APM anomaly detection"), # 16
+            DeployStep("Backfill raw ECS access logs"), # 17
             DeployStep("Enable logs + metrics ML jobs"), # 18
             DeployStep("Create SLOs", items_total=3),  # 19
             DeployStep("Install OTel integrations", items_total=5),  # 20
             DeployStep("Create OOTB alerts, SLOs and ML jobs"),  # 21
         ])
-        _notify = callback or (lambda p: None)
+        _callback = callback or (lambda p: None)
+
+        def _notify(p: DeployProgress) -> None:
+            p.stamp_times()
+            _callback(p)
+
+        # Seconds per deploy_all call, logged as one line at the end (#5161). Unlike the
+        # per-step times, these cover every second of the deploy, including work a step
+        # method does before or after its notifications.
+        timings: list[tuple[str, float]] = []
+
+        @contextmanager
+        def _timed(label: str):
+            t0 = time.monotonic()
+            try:
+                yield
+            finally:
+                timings.append((label, time.monotonic() - t0))
+
+        self.progress.started_at = time.time()
         _notify(self.progress)
 
         try:
             with httpx.Client(timeout=60.0, verify=True) as client:
-                self._check_connectivity(client, _notify)
-                self._report_elastic_url_step(_notify)
-                self._derive_otlp_step(client, _notify)
-                self._cleanup_all_scenarios_step(client, _notify)
-                self._configure_platform_settings(client, _notify)
+                with _timed("connectivity"):
+                    self._check_connectivity(client, _notify)
+                with _timed("elastic_url"):
+                    self._report_elastic_url_step(_notify)
+                with _timed("otlp"):
+                    self._derive_otlp_step(client, _notify)
+                with _timed("cleanup"):
+                    self._cleanup_all_scenarios_step(client, _notify)
+                with _timed("platform_settings"):
+                    self._configure_platform_settings(client, _notify)
                 # Fire the early-start hook after platform settings so _enable
                 # runs before log generators write to logs.ecs — otherwise the
                 # plain logs.ecs index blocks wired-stream creation and the
@@ -199,35 +230,73 @@ class ScenarioDeployer(
                 # A hook failure must never abort the rest of the deploy.
                 if on_otlp_ready is not None and self.progress.otlp_endpoint:
                     try:
-                        on_otlp_ready(self.progress.otlp_endpoint)
+                        with _timed("start_generators"):
+                            on_otlp_ready(self.progress.otlp_endpoint)
                     except Exception:
                         logger.warning(
                             "on_otlp_ready hook raised an exception; ignoring",
                             exc_info=True,
                         )
-                self._deploy_apm_rollup(client, _notify)
-                # Start the APM ML job early so ES processes the 12h backfill
-                # server-side during the intervening steps; the catch-up poll
-                # runs at the very end via _finalize_apm_anomaly_detection.
-                self._setup_apm_anomaly_detection(client, _notify)
-                self._deploy_workflows(client, _notify)
-                self._deploy_knowledge_base(client, _notify)
-                self._deploy_tools(client, _notify)
-                self._deploy_agent(client, _notify)
-                self._deploy_scenario_stream(client, _notify)
-                self._deploy_knowledge_indicators(client, _notify)
-                self._deploy_significant_events(client, _notify)
-                self._deploy_data_views(client, _notify)
-                self._deploy_dashboard(client, _notify)
-                self._deploy_alerting(client, _notify)
-                self._deploy_ecs_log_backfill(client, _notify)
-                self._deploy_logs_ml_jobs(client, _notify)
-                self._deploy_slos(client, _notify)
-                self._install_integrations(client, _notify)
-                self._create_ootb_package_templates(client, _notify)
+                # Phase A ends with the dashboard. The fork needs the generators' data
+                # in logs.otel; the data views need the fork; the dashboard needs the
+                # data views.
+                with _timed("stream"):
+                    self._deploy_scenario_stream(client, _notify)
+                with _timed("data_views"):
+                    self._deploy_data_views(client, _notify)
+                with _timed("dashboards"):
+                    self._deploy_dashboard(client, _notify)
+                self.progress.phases["dashboard"] = True
+                _notify(self.progress)
+
+                # Phase B: tools need the workflows and the KB; the agent needs the
+                # tools; the rules need the workflows and the stream. The agent must
+                # exist before a fault: the RCA workflow its alert starts runs it.
+                with _timed("workflows"):
+                    self._deploy_workflows(client, _notify)
+                with _timed("knowledge_base"):
+                    self._deploy_knowledge_base(client, _notify)
+                with _timed("tools"):
+                    self._deploy_tools(client, _notify)
+                with _timed("agent"):
+                    self._deploy_agent(client, _notify)
+                with _timed("knowledge_indicators"):
+                    self._deploy_knowledge_indicators(client, _notify)
+                with _timed("significant_events"):
+                    self._deploy_significant_events(client, _notify)
+                with _timed("alerting"):
+                    self._deploy_alerting(client, _notify)
+                if self._is_serverless():
+                    # Nightshift's first suggestions, now that telemetry has been
+                    # flowing for a few minutes and the knowledge indicators exist.
+                    # Before phase C, so they are never about a fault the track starts.
+                    with _timed("nightshift_onboarding"):
+                        self._start_nightshift_onboarding(client)
+                self.progress.phases["investigation"] = True
+                _notify(self.progress)
+
+                # Phase C: history, ML, SLOs and package assets. The rollup sets the
+                # metrics look-back the backfill relies on; the APM ML job starts
+                # here and trains while the rest runs; the logs/metrics ML jobs need
+                # the backfill; the OOTB assets need the integrations.
+                with _timed("apm_rollup"):
+                    self._deploy_apm_rollup(client, _notify)
+                with _timed("apm_ml_setup"):
+                    self._setup_apm_anomaly_detection(client, _notify)
+                with _timed("backfill"):
+                    self._deploy_ecs_log_backfill(client, _notify)
+                with _timed("logs_metrics_ml"):
+                    self._deploy_logs_ml_jobs(client, _notify)
+                with _timed("slos"):
+                    self._deploy_slos(client, _notify)
+                with _timed("integrations"):
+                    self._install_integrations(client, _notify)
+                with _timed("ootb"):
+                    self._create_ootb_package_templates(client, _notify)
                 # Block on APM datafeed catch-up now; should be near-instant
                 # since ES has been training throughout the steps above.
-                self._finalize_apm_anomaly_detection(client, _notify)
+                with _timed("apm_ml_catchup"):
+                    self._finalize_apm_anomaly_detection(client, _notify)
                 # Spawn a background thread that waits for all services to appear
                 # in traces, then re-runs the SLO workflow to capture the full set.
                 # Returns immediately; never blocks or raises.
@@ -237,7 +306,13 @@ class ScenarioDeployer(
             logger.exception("Deployment failed")
 
         self.progress.finished = True
+        self.progress.finished_at = time.time()
         _notify(self.progress)
+        logger.info(
+            "Deploy timings: %s, total=%.1fs",
+            ", ".join(f"{label}={secs:.1f}s" for label, secs in timings),
+            self.progress.finished_at - self.progress.started_at,
+        )
         return self.progress
 
     def detect_existing(self) -> dict[str, Any]:

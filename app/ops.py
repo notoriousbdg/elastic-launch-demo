@@ -265,23 +265,41 @@ def reset_progress(controller: Any) -> None:
         _PROGRESS.pop(controller, None)
 
 
-def _record_and_complete(inst: Any, cmd: OpsCommand) -> list[int]:
-    """Record *cmd* against every active channel; return the channels now complete."""
+def _expected_by_channel(inst: Any, channels: Any = None) -> dict[int, list[OpsCommand]]:
+    """Each of *channels* (default: the unfixed ones) with its parsed remediation lines.
+
+    Channels without remediation lines are left out.
+    """
     controller = inst.chaos_controller
     registry = getattr(controller, "_channel_registry", {}) or {}
     profile = ops_profile.profile_for(inst)
+    out: dict[int, list[OpsCommand]] = {}
+    # Faults that auto-expired before anyone fixed them still need their fix recorded.
+    for ch in controller.get_unfixed_channels() if channels is None else channels:
+        expected = expected_commands((registry.get(ch) or {}).get("remediation_command"), profile)
+        if expected:
+            out[ch] = expected
+    return out
+
+
+def _matching_channels(inst: Any, cmd: OpsCommand) -> list[int]:
+    """Unfixed channels of *inst* with a remediation line that *cmd* matches."""
+    return [ch for ch, expected in _expected_by_channel(inst).items()
+            if any(matches(cmd, exp) for exp in expected)]
+
+
+def _record_and_complete(inst: Any, cmd: OpsCommand) -> list[int]:
+    """Record *cmd* against every active channel; return the channels now complete."""
+    controller = inst.chaos_controller
     progress = _progress_for(controller)
     completed: list[int] = []
-    # Faults that auto-expired before anyone fixed them still need their fix recorded.
     active = controller.get_unfixed_channels()
+    by_channel = _expected_by_channel(inst, active)
     with progress.lock:
         for ch in list(progress.channels):
             if ch not in active:
                 progress.channels.pop(ch, None)
-        for ch in active:
-            expected = expected_commands((registry.get(ch) or {}).get("remediation_command"), profile)
-            if not expected:
-                continue
+        for ch, expected in by_channel.items():
             triggered_at = controller.get_channel_status(ch).get("triggered_at")
             entry = progress.channels.get(ch)
             if entry is None or entry["triggered_at"] != triggered_at:
@@ -561,6 +579,98 @@ def list_actions(profile: dict[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
+# ── Contexts (which deployment a command is for) ──────────────────────────
+
+CONTEXT_FLAGS = ("--context",)
+
+
+class AmbiguousContext(OpsError):
+    """Several deployments could take the command and none was named."""
+
+    def __init__(self, message: str, contexts: list[dict[str, str]]):
+        super().__init__(message)
+        self.contexts = contexts
+
+
+def split_context(command: str | list[str]) -> tuple[str | None, str | list[str]]:
+    """Take ``--context <name>`` / ``--context=<name>`` out of an invocation.
+
+    Returns ``(context or None, command without it)``; a string stays a string.
+    Runbooks render ``opsctl --context <name> <verb> ...``, so a command copied
+    from one into the API directly still works.
+    """
+    if isinstance(command, str):
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            return None, command  # parse_command reports the quoting error
+        was_str = True
+    else:
+        tokens = [str(t) for t in command]
+        was_str = False
+    context = None
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        name, eq, value = tok.partition("=")
+        if name in CONTEXT_FLAGS:
+            if not eq:
+                if i + 1 >= len(tokens) or tokens[i + 1].startswith("-"):
+                    raise OpsError(f"error: flag needs an argument: {name}")
+                value = tokens[i + 1]
+                i += 1
+            if not value.strip():
+                raise OpsError(f"error: flag needs an argument: {name}")
+            context = value.strip()
+        else:
+            out.append(tok)
+        i += 1
+    if context is None:
+        return None, command
+    return context, (" ".join(shlex.quote(t) for t in out) if was_str else out)
+
+
+def describe_contexts(instances: dict[str, Any]) -> list[dict[str, str]]:
+    """``[{name, description}]`` for ``opsctl contexts`` and ambiguity errors."""
+    return [{"name": dep_id, "description": str(getattr(inst, "scenario_name", "") or "")}
+            for dep_id, inst in sorted(instances.items())]
+
+
+def resolve_deployment(instances: dict[str, Any], command: str | list[str]) -> str:
+    """The deployment an invocation without ``--context`` is meant for.
+
+    1. Deployments whose scenario accepts the command (it parses with that profile).
+    2. Of those, the ones where it matches a remediation line of an unfixed channel:
+       exactly one wins.
+    3. Otherwise exactly one accepting deployment wins.
+    Anything else raises AmbiguousContext rather than guessing.
+    """
+    if len(instances) == 1:
+        return next(iter(instances))
+    accepted: dict[str, OpsCommand] = {}
+    first_error: OpsError | None = None
+    for dep_id, inst in sorted(instances.items()):
+        try:
+            accepted[dep_id] = parse_command(command, ops_profile.profile_for(inst))
+        except OpsError as exc:
+            first_error = first_error or exc
+    if not accepted and first_error is not None:
+        raise first_error  # wrong everywhere: report the command error, not the context
+    fixing = [dep_id for dep_id, cmd in accepted.items() if _matching_channels(instances[dep_id], cmd)]
+    if len(fixing) == 1:
+        return fixing[0]
+    if len(accepted) == 1 and not fixing:
+        return next(iter(accepted))
+    contexts = describe_contexts(instances)
+    names = ", ".join(c["name"] for c in contexts)
+    raise AmbiguousContext(
+        f"error: {len(contexts)} contexts are running ({names}); choose one with --context <name>. "
+        "See 'opsctl contexts'.",
+        contexts,
+    )
+
+
 def execute(inst: Any, command: str | list[str], dry_run: bool = False,
             user: str | None = None) -> dict[str, Any]:
     """Run one opsctl invocation against *inst*. Raises OpsError on bad input.
@@ -577,6 +687,7 @@ def execute(inst: Any, command: str | list[str], dry_run: bool = False,
         "target": cmd.target,
         "namespace": cmd.namespace or None,
         "timestamp": _now_iso(),
+        "context": getattr(inst, "deployment_id", None),
     }
     if dry_run:
         ref = _ctx(profile, cmd).get("ref") or cmd.target
