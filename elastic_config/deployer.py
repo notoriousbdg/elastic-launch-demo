@@ -246,6 +246,15 @@ class ScenarioDeployer(
                     self._deploy_data_views(client, _notify)
                 with _timed("dashboards"):
                     self._deploy_dashboard(client, _notify)
+                if self._is_serverless():
+                    # Challenge 1 opens Nightshift, so finish its onboarding here: press
+                    # "Proceed" past Add data, so it looks for first investigations in the
+                    # telemetry that is now flowing. Create the stream's Nightshift source
+                    # first (the knowledge indicators step reuses it): that cancels the
+                    # LLM run Kibana starts for a new source, before onboarding can race it.
+                    with _timed("nightshift_onboarding"):
+                        self._ensure_source_serverless(client)
+                        self._start_nightshift_onboarding(client)
                 self.progress.phases["dashboard"] = True
                 _notify(self.progress)
 
@@ -266,12 +275,6 @@ class ScenarioDeployer(
                     self._deploy_significant_events(client, _notify)
                 with _timed("alerting"):
                     self._deploy_alerting(client, _notify)
-                if self._is_serverless():
-                    # Nightshift's first suggestions, now that telemetry has been
-                    # flowing for a few minutes and the knowledge indicators exist.
-                    # Before phase C, so they are never about a fault the track starts.
-                    with _timed("nightshift_onboarding"):
-                        self._start_nightshift_onboarding(client)
                 self.progress.phases["investigation"] = True
                 _notify(self.progress)
 

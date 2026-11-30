@@ -117,7 +117,7 @@ def _phase_recording_deployer(monkeypatch, serverless=False):
         SimpleNamespace(namespace="demo"), "https://es.example", "https://kb.example", "key",
     )
     calls = []
-    for name in _PHASE_A + _PHASE_B + _PHASE_C + ["_start_nightshift_onboarding"]:
+    for name in _PHASE_A + _PHASE_B + _PHASE_C + ["_ensure_source_serverless", "_start_nightshift_onboarding"]:
         monkeypatch.setattr(
             dep, name, lambda *a, _n=name: calls.append((_n, dict(dep.progress.phases))),
         )
@@ -148,13 +148,23 @@ def test_deploy_all_runs_phases_in_order_and_reports_each(monkeypatch):
     assert seen[-1] == (True, True, True)
 
 
-def test_deploy_all_starts_nightshift_onboarding_after_phase_b_on_serverless(monkeypatch):
+def test_deploy_all_finishes_nightshift_onboarding_in_phase_a_on_serverless(monkeypatch):
+    # Challenge 1 opens Nightshift: its onboarding must be past Add data when the dashboard phase is done.
     dep, calls = _phase_recording_deployer(monkeypatch, serverless=True)
     dep.deploy_all()
     order = [n for n, _ in calls]
-    i = order.index("_start_nightshift_onboarding")
-    assert order[i - 1] == _PHASE_B[-1] and order[i + 1] == _PHASE_C[0]
-    assert dict(calls)["_start_nightshift_onboarding"] == {"dashboard": True, "investigation": False}
+    i = order.index("_ensure_source_serverless")
+    assert order[i - 1] == _PHASE_A[-1]
+    assert order[i + 1] == "_start_nightshift_onboarding"
+    assert order[i + 2] == _PHASE_B[0]
+    assert dict(calls)["_start_nightshift_onboarding"] == {"dashboard": False, "investigation": False}
+
+
+def test_deploy_all_skips_nightshift_onboarding_off_serverless(monkeypatch):
+    dep, calls = _phase_recording_deployer(monkeypatch, serverless=False)
+    dep.deploy_all()
+    names = [n for n, _ in calls]
+    assert "_start_nightshift_onboarding" not in names and "_ensure_source_serverless" not in names
 
 
 def test_step_list_matches_step_idx():
