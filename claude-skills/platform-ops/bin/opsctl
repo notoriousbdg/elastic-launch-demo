@@ -2,9 +2,13 @@
 """opsctl - apply changes through the operations API of the running environment.
 
 Every change is recorded in the audit trail with a change id. The verbs, kinds and
-help text come from the running scenario's ops profile (GET /api/ops/profile), so the
-same CLI fits every scenario; the built-in help below is only used when the API
-cannot be reached.
+help text come from the context's ops profile (GET /api/ops/profile), so the same CLI
+fits every environment; the built-in help below is only used when the API cannot be
+reached.
+
+When several contexts run behind the same API, ``--context <name>`` (or
+OPSCTL_CONTEXT) picks one. Without it the API works the context out from the command
+and refuses when it can't tell.
 """
 
 import json
@@ -40,9 +44,42 @@ FALLBACK_VERBS = [
 ]
 
 
+class UsageError(Exception):
+    pass
+
+
+def take_context(argv: list) -> tuple:
+    """Pull ``--context <name>`` / ``--context=<name>`` out of argv (any position)."""
+    context = None
+    rest = []
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        name, eq, value = tok.partition("=")
+        if name == "--context":
+            if not eq:
+                if i + 1 >= len(argv) or argv[i + 1].startswith("-"):
+                    raise UsageError("error: flag needs an argument: --context")
+                value = argv[i + 1]
+                i += 1
+            if not value.strip():
+                raise UsageError("error: flag needs an argument: --context")
+            context = value.strip()
+        else:
+            rest.append(tok)
+        i += 1
+    return context, rest
+
+
+CONTEXT = None  # set by main() from --context, else the environment
+
+
+def env_context():
+    return os.environ.get("OPSCTL_CONTEXT") or os.environ.get("OPSCTL_DEPLOYMENT") or None
+
+
 def _deployment_query() -> str:
-    dep = os.environ.get("OPSCTL_DEPLOYMENT")
-    return f"?deployment_id={urllib.parse.quote(dep)}" if dep else ""
+    return f"?deployment_id={urllib.parse.quote(CONTEXT)}" if CONTEXT else ""
 
 
 def request(method: str, path: str, payload: dict | None = None) -> tuple:
@@ -71,6 +108,8 @@ def profile() -> dict:
     status, body = request("GET", "/api/ops/profile" + _deployment_query())
     if status == 200 and body.get("verbs"):
         return body
+    if status == 404 and CONTEXT:
+        raise UsageError(f'error: context "{CONTEXT}" not found. See \'opsctl contexts\'.')
     return {
         "banner": "opsctl applies changes to the running environment. "
                   "Every applied change is written to the audit log with a change id.",
@@ -82,6 +121,38 @@ def profile() -> dict:
     }
 
 
+def ambiguity_notice(prof: dict) -> str:
+    """Several contexts and none chosen: say so instead of showing the generic verbs silently."""
+    if not prof.get("ambiguous"):
+        return ""
+    names = ", ".join(c.get("name", "") for c in prof.get("contexts") or [])
+    n = len(prof.get("contexts") or [])
+    return (f"{n} contexts are running ({names}): add --context <name> to see that "
+            "context's commands.\n\n")
+
+
+def format_contexts(contexts: list, current=None) -> str:
+    width = max([len(c.get("name", "")) for c in contexts] + [4])
+    return "\n".join(f"{'*' if c.get('name') == current else ' '} {c.get('name', '').ljust(width)}  "
+                     f"{c.get('description', '')}".rstrip() for c in contexts)
+
+
+def contexts_cmd() -> int:
+    status, body = request("GET", "/api/deployments")
+    if status != 200 or not isinstance(body, list):
+        msg = body.get("error") if isinstance(body, dict) else None
+        print(msg or f"error: could not list contexts (HTTP {status})", file=sys.stderr)
+        return 1
+    contexts = [{"name": d.get("deployment_id", ""), "description": d.get("scenario_name", "")}
+                for d in sorted(body, key=lambda d: d.get("deployment_id", ""))]
+    if not contexts:
+        print("No contexts are running.")
+        return 0
+    current = CONTEXT or (contexts[0]["name"] if len(contexts) == 1 else None)
+    print(format_contexts(contexts, current))
+    return 0
+
+
 def usage(prof: dict) -> str:
     verbs = prof.get("verbs") or []
     width = max([len(v["verb"]) for v in verbs] + [len("guide")])
@@ -91,8 +162,10 @@ def usage(prof: dict) -> str:
     lines += [
         f"  {'plan'.ljust(width)}  Dry run: show what a command would change without applying it",
         f"  {'guide'.ljust(width)}  Where this environment's telemetry is and how to query it",
+        f"  {'contexts'.ljust(width)}  List the contexts (environments) this API serves",
         "",
         "Options:",
+        "  --context NAME    Context to act on (required when several run and the command fits more than one)",
     ]
     if prof.get("namespaces"):
         lines.append("  -n, --namespace   Namespace of the target (omit for cluster or account scoped objects)")
@@ -101,6 +174,7 @@ def usage(prof: dict) -> str:
         "",
         "Environment:",
         f"  OPSCTL_API        Operations API (current: {API})",
+        "  OPSCTL_CONTEXT    Default context (overridden by --context)",
     ]
     if prof.get("offline"):
         lines += ["", "(operations API unreachable: showing the built-in verb list)"]
@@ -118,16 +192,29 @@ def verb_usage(prof: dict, verb: dict) -> str:
 
 
 def main(argv: list) -> int:
+    global CONTEXT
+    try:
+        context, argv = take_context(list(argv))
+    except UsageError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    CONTEXT = context or env_context()
     if argv and argv[0] in ("--version", "version"):
         print(VERSION)
         return 0
-    prof = profile()
+    if argv and argv[0] == "contexts":
+        return contexts_cmd()
+    try:
+        prof = profile()
+    except UsageError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     if not argv or argv[0] in ("-h", "--help", "help"):
-        print(usage(prof))
+        print(ambiguity_notice(prof) + usage(prof))
         return 0
     if argv[0] == "guide":
         text = prof.get("guide") or "No telemetry guide is published for this environment."
-        print(text)
+        print(ambiguity_notice(prof) + text)
         return 0
 
     args = list(argv)
@@ -142,30 +229,38 @@ def main(argv: list) -> int:
     verbs = {v["verb"]: v for v in prof.get("verbs") or []}
     verb = args[0]
     if verb in verbs and ("-h" in args[1:] or "--help" in args[1:]):
-        print(verb_usage(prof, verbs[verb]))
+        print(ambiguity_notice(prof) + verb_usage(prof, verbs[verb]))
         return 0
 
     # The API validates the verb, target and flags against the scenario's profile.
     payload = {"argv": args, "dry_run": dry_run}
-    if os.environ.get("OPSCTL_DEPLOYMENT"):
-        payload["deployment_id"] = os.environ["OPSCTL_DEPLOYMENT"]
+    if CONTEXT:
+        payload["deployment_id"] = CONTEXT
     status, body = request("POST", "/api/ops/actions", payload)
     if status != 200 or body.get("error"):
         msg = body.get("error") or f"error: request failed (HTTP {status})"
-        if status == 404:
-            msg = "error: the server could not find the target environment (no deployment registered)"
+        if status == 404 and not body.get("contexts"):
+            msg = "error: the server could not find the target environment (no context is running)"
         print(msg if msg.startswith("error") else f"error: {msg}", file=sys.stderr)
+        contexts = body.get("contexts")
+        if contexts:
+            print("\nContexts:\n" + format_contexts(contexts), file=sys.stderr)
+            example = ["opsctl", "--context", contexts[0].get("name", "<name>")]
+            example += (["plan"] if dry_run else []) + args
+            print(f"\ne.g. {' '.join(example)}", file=sys.stderr)
         return 1
 
     if body.get("status") == "planned":
-        print(f"Plan: {' '.join(args)}")
+        where = f"   context: {body['context']}" if body.get("context") else ""
+        print(f"Plan: {' '.join(args)}{where}")
         for line in body.get("changes", []):
             print(f"  {line}")
         print("\nNo changes applied (dry run). Run without 'plan' to apply.")
         return 0
 
     print(body.get("message", "applied"))
-    print(f"change id: {body.get('change_id', '-')}  ({body.get('timestamp', '')})")
+    where = f"   context: {body['context']}" if body.get("context") else ""
+    print(f"change id: {body.get('change_id', '-')}  ({body.get('timestamp', '')}){where}")
     return 0
 
 

@@ -149,8 +149,8 @@ class SloMixin:
             except Exception as exc:
                 logger.warning("SLO refresh worker failed: %s", exc)
             if self._is_serverless():
-                # Telemetry is flowing now, so Nightshift's first suggestions are
-                # about the scenario (the onboarding page's Add data "Proceed").
+                # Fallback for deploy_all's call after phase B (Nightshift may not
+                # have been installed yet then). A no-op once onboarding has started.
                 with httpx.Client(timeout=60.0) as client:
                     self._start_nightshift_onboarding(client)
 

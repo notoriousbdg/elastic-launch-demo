@@ -2,14 +2,64 @@
 
 from __future__ import annotations
 
+import logging
+import time
 import urllib.parse
 
 import httpx
 
-from elastic_config.deployer_base import _kibana_headers, _retry_http, ProgressCallback, StepIdx
+from elastic_config.deployer_base import _es_headers, _kibana_headers, _retry_http, ProgressCallback, StepIdx
+
+logger = logging.getLogger("deployer")
+
+# Kibana rejects a data view whose pattern matches no index. The data views now come
+# a minute or so after the generators start (#5161), so a pattern can still be empty.
+_VIEW_INDEX_WAIT_S = 60.0
+_VIEW_INDEX_POLL_S = 5.0
 
 
 class DataViewsMixin:
+
+    def _view_pattern_has_data(self, client: httpx.Client, title: str) -> bool:
+        """True unless Elasticsearch says that no index, alias or data stream matches
+        the data view title. Errors and unexpected answers count as True, so they never
+        hold up the deploy."""
+        try:
+            resp = client.get(
+                f"{self.elastic_url}/_resolve/index/{urllib.parse.quote(title, safe=',*')}",
+                headers=_es_headers(self.api_key),
+                params={"ignore_unavailable": "true", "expand_wildcards": "open"},
+            )
+            if resp.status_code >= 300:
+                return True
+            body = resp.json()
+        except (httpx.HTTPError, ValueError):
+            return True
+        if not isinstance(body, dict) or not {"indices", "aliases", "data_streams"} & body.keys():
+            return True
+        return bool(body.get("indices") or body.get("aliases") or body.get("data_streams"))
+
+    def _wait_for_view_indices(self, client: httpx.Client, views: list[dict], step, notify) -> None:
+        """Wait up to _VIEW_INDEX_WAIT_S for the data views the platform dashboard's
+        panels use (logs, traces, metrics) to match some data. Then return either way.
+        The others are left out: the ECS logs view, for one, has no data until the
+        backfill in the last phase, and Kibana creates it anyway."""
+        dashboard_ids = {f"logs.otel.{self.ns}", f"traces.otel.{self.ns}", f"metrics.otel.{self.ns}"}
+        pending = [
+            v["data_view"]["title"] for v in views
+            if v.get("data_view", {}).get("id") in dashboard_ids
+        ]
+        deadline = time.monotonic() + _VIEW_INDEX_WAIT_S
+        while True:
+            pending = [t for t in pending if not self._view_pattern_has_data(client, t)]
+            if not pending:
+                return
+            if time.monotonic() >= deadline:
+                logger.warning("Data views: no data yet for %s; creating them anyway", ", ".join(pending))
+                return
+            step.detail = f"Waiting for data in {', '.join(pending)}"
+            notify(self.progress)
+            time.sleep(_VIEW_INDEX_POLL_S)
 
     def _deploy_data_views(self, client: httpx.Client, notify: ProgressCallback):
         step = self._step(StepIdx.DATA_VIEWS)
@@ -87,6 +137,9 @@ class DataViewsMixin:
                 "override": True,
             },
         ]
+
+        self._wait_for_view_indices(client, views, step, notify)
+        step.detail = ""
 
         step.items_total = len(views)
         created = 0

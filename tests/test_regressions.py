@@ -170,17 +170,23 @@ def test_progress_endpoints_do_not_fall_back_for_unknown_id(monkeypatch):
     import asyncio
 
     import app.main as main
+    from app.progress import ProgressStore
 
     other = {"finished": False, "error": "", "steps": [{"name": "other"}]}
-    monkeypatch.setattr(main, "_deploy_progress", {"other-dep": other})
-    monkeypatch.setattr(main, "_teardown_progress", {"other-dep": other})
+    deploy = ProgressStore()
+    teardown = ProgressStore()
+    deploy.set("other-dep", other)
+    teardown.set("other-dep", other)
+    monkeypatch.setattr(main, "_deploy_progress", deploy)
+    monkeypatch.setattr(main, "_teardown_progress", teardown)
 
     for handler in (main.setup_progress, main.teardown_progress):
         unknown = asyncio.run(handler("stale-id"))
-        assert unknown is not other
         assert unknown["finished"] is True and unknown["error"]
-        assert asyncio.run(handler("other-dep")) is other
-        assert asyncio.run(handler(None)) is other
+        assert "No progress recorded" in unknown["error"]
+        # ProgressStore returns copies; compare by value, not identity.
+        assert asyncio.run(handler("other-dep")) == other
+        assert asyncio.run(handler(None)) == other
 
 
 # ── teardown left the dashboard tag behind ──
