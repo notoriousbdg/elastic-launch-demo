@@ -112,7 +112,8 @@ def test_ch02_phases():
     logs, m = _run(2, "during")
     assert _between(_v(m, "game_server.physics.overflow_events_per_min"), 80, 250)
     assert _between(_v(m, "game_server.physics.max_body_velocity_mps"), 1e4, 1e6)
-    tick = _v(m, "game_server.tick_rate")
+    # The dip depends on the random entity count; 4 cycles miss it ~2% of the time.
+    tick = _v(records(phase(2, "during"), cycles=12)[1], "game_server.tick_rate")
     assert _between(tick, 45, 64) and min(tick) < 63.4  # mild dip only
     _assert_baseline(m, skip=(2,))
     assert _status(logs, "physics_status", "config.physics_revision") == {"physics-tuning-r19"}

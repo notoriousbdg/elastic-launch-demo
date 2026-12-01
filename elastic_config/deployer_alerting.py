@@ -176,7 +176,7 @@ def universal_policy_bodies(
         )
     if nightshift_wf_id:
         out[ids["nightshift"]] = policy(
-            "Nightshift Investigation", "Starts a Nightshift investigation once per fault (all channels).",
+            "Nightshift Investigation", "Starts a nightshift investigation once per fault (all channels).",
             nightshift_wf_id, [f"{ns}-hitl", f"{ns}-auto"], "active",
         )
     if close_wf_id:

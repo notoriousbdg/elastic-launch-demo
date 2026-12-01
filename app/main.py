@@ -10,6 +10,7 @@ from contextvars import ContextVar
 from typing import Optional
 
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -39,6 +40,7 @@ logger = logging.getLogger("nova7")
 
 # ── Multi-tenancy singletons ──────────────────────────────────────────────────
 from app.op_queue import OperationQueue
+from app.progress import IDLE as PROGRESS_IDLE, ProgressStore
 from app.registry import InstanceRegistry
 from app.store import ChaosStore, DeploymentStore
 
@@ -46,17 +48,6 @@ registry = InstanceRegistry()
 store = DeploymentStore()
 chaos_store = ChaosStore()
 op_queue = OperationQueue()
-
-
-def _queued_step(position: int, total: int) -> dict:
-    """Synthetic 'Queued' progress step that mirrors DeployStep.to_dict() shape."""
-    return {
-        "name": "Queued",
-        "status": "running",
-        "detail": f"Position {position} of {total} in queue",
-        "items_total": 0,
-        "items_done": 0,
-    }
 
 
 def _purge_deployment_records(deployment_id: str) -> None:
@@ -67,9 +58,9 @@ def _purge_deployment_records(deployment_id: str) -> None:
     chaos_store.delete_platform_state(deployment_id)
 
 
-# In-memory progress trackers keyed by deployment_id
-_deploy_progress: dict[str, dict] = {}
-_teardown_progress: dict[str, dict] = {}
+# In-memory progress trackers keyed by deployment_id (thread-safe)
+_deploy_progress = ProgressStore()
+_teardown_progress = ProgressStore()
 
 
 class AmbiguousDeployment(Exception):
@@ -169,7 +160,7 @@ async def lifespan(app: FastAPI):
             def _progress_cb(progress):
                 d = progress.to_dict()
                 d["scenario_name"] = _scenario_name
-                _deploy_progress[dep_id] = d
+                _deploy_progress.set(dep_id, d)
                 steps = d.get("steps") or []
                 if steps:
                     last = steps[-1]
@@ -275,14 +266,7 @@ async def lifespan(app: FastAPI):
 
         def _make_on_position(s_id: str):
             def _on_position(position: int, total: int) -> None:
-                entry = _deploy_progress.get(s_id)
-                if not entry or entry.get("finished"):
-                    return
-                steps = entry.get("steps") or []
-                if steps and steps[0].get("name") == "Queued":
-                    steps[0] = _queued_step(position, total)
-                else:
-                    entry["steps"] = [_queued_step(position, total)]
+                _deploy_progress.set_queue_position(s_id, position, total)
             return _on_position
 
         for scenario_id in ACTIVE_SCENARIO_LIST:
@@ -294,12 +278,7 @@ async def lifespan(app: FastAPI):
                 "Auto-deploy triggered from environment variables (scenario=%s)",
                 scenario_id,
             )
-            _deploy_progress[scenario_id] = {
-                "finished": False, "error": "",
-                "scenario_id": scenario_id,
-                "scenario_name": scenario.scenario_name,
-                "steps": [_queued_step(1, 1)],
-            }
+            _deploy_progress.start_queued(scenario_id, scenario_id, scenario.scenario_name)
             op_queue.submit_deploy(
                 scenario_id,
                 _make_auto_deploy(scenario_id, scenario_id, scenario, deployer),
@@ -550,7 +529,7 @@ async def health():
 
 
 @app.get("/chaos", response_class=HTMLResponse)
-async def chaos_page(deployment_id: Optional[str] = None):
+def chaos_page(deployment_id: Optional[str] = None):
     if not deployment_id and len(registry.all_instances()) > 1:
         # The selector lists each deployment with its own chaos link.
         return RedirectResponse("/", status_code=307)
@@ -572,7 +551,7 @@ async def list_scenarios():
 
 
 @app.post("/api/scenarios/reload")
-async def reload_scenarios():
+def reload_scenarios():
     """Re-scan scenarios/*/scenario.yaml and reload all scenarios from disk."""
     from scenario_engine import reload_registry
 
@@ -580,7 +559,7 @@ async def reload_scenarios():
 
 
 @app.get("/api/scenarios/{scenario_id}/download")
-async def download_scenario(scenario_id: str):
+def download_scenario(scenario_id: str):
     """Download a scenario folder as a zip archive named <scenario_id>.zip."""
     from scenario_engine import export_scenario_zip
 
@@ -602,7 +581,7 @@ async def upload_scenario(request: Request):
 
     body = await request.body()
     try:
-        result = import_scenario_zip(body)
+        result = await run_in_threadpool(import_scenario_zip, body)
     except (ValueError, zipfile.BadZipFile) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     return result
@@ -631,15 +610,15 @@ async def fetch_github_scenarios(request: Request):
         return JSONResponse({"error": "repo_url is required"}, status_code=400)
 
     try:
-        data = fetch_github_zipball(repo_url, token)
-        result = import_scenarios_from_archive(data)
+        data = await run_in_threadpool(fetch_github_zipball, repo_url, token)
+        result = await run_in_threadpool(import_scenarios_from_archive, data)
     except (ValueError, zipfile.BadZipFile) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     return result
 
 
 @app.get("/api/scenario")
-async def current_scenario(deployment_id: Optional[str] = None):
+def current_scenario(deployment_id: Optional[str] = None):
     """Return active scenario metadata."""
     scenario = _get_scenario_for_deployment(deployment_id)
     return {
@@ -686,7 +665,7 @@ async def list_deployments():
 
 
 @app.post("/api/deployments/{deployment_id}/stop")
-async def stop_deployment(deployment_id: str):
+def stop_deployment(deployment_id: str):
     """Stop a specific deployment's generators."""
     inst = registry.get(deployment_id)
     if not inst:
@@ -699,7 +678,7 @@ async def stop_deployment(deployment_id: str):
 
 
 @app.delete("/api/deployments/{deployment_id}")
-async def remove_deployment(deployment_id: str):
+def remove_deployment(deployment_id: str):
     """Remove a deployment from registry and store."""
     inst = registry.remove(deployment_id)
     if inst:
@@ -829,6 +808,11 @@ def _ops_profile_for(deployment_id: Optional[str]) -> dict:
     return ops_profile.profile_for(inst)
 
 
+def _ops_contexts() -> list[dict]:
+    from app import ops
+    return ops.describe_contexts(registry.all_instances())
+
+
 @app.get("/api/ops/actions")
 async def ops_actions(deployment_id: Optional[str] = None):
     from app import ops
@@ -839,23 +823,46 @@ async def ops_actions(deployment_id: Optional[str] = None):
 async def ops_profile_view(deployment_id: Optional[str] = None):
     """The running scenario's opsctl vocabulary, help and telemetry guide."""
     from app import ops_profile
-    return ops_profile.public_view(_ops_profile_for(deployment_id))
+    view = ops_profile.public_view(_ops_profile_for(deployment_id))
+    if deployment_id:
+        view["context"] = deployment_id
+    else:
+        contexts = _ops_contexts()
+        if len(contexts) > 1:
+            # No context named while several run: the verbs shown are the neutral set.
+            view = {**view, "ambiguous": True, "contexts": contexts}
+        elif contexts:
+            view["context"] = contexts[0]["name"]
+    return view
 
 
 @app.post("/api/ops/actions")
 async def ops_apply(body: dict):
     from app import ops
-    inst = _get_instance(body.get("deployment_id"))
-    if not inst:
-        return JSONResponse(status_code=404, content={"error": "No active deployment"})
     command = body.get("argv")
     if command is None:
         command = body.get("command")
     if not command or not isinstance(command, (str, list)):
         return JSONResponse(status_code=400, content={"error": "error: you must specify a command (argv or command)"})
     try:
+        # "--context <name>" inside the command (copied from a runbook) names the deployment too.
+        context, command = ops.split_context(command)
+        deployment_id = body.get("deployment_id") or context
+        if not deployment_id:
+            instances = registry.all_instances()
+            if not instances:
+                return JSONResponse(status_code=404, content={"error": "No active deployment"})
+            # Several deployments: work out from the command which one it is for.
+            deployment_id = ops.resolve_deployment(instances, command)
+        inst = _get_instance(deployment_id)
+        if not inst:
+            return JSONResponse(status_code=404, content={
+                "error": f'error: context "{deployment_id}" not found. See \'opsctl contexts\'.',
+                "contexts": _ops_contexts()})
         return ops.execute(inst, command, dry_run=bool(body.get("dry_run")),
                            user=body.get("user"))
+    except ops.AmbiguousContext as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc), "contexts": exc.contexts})
     except ops.OpsError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
 
@@ -1113,7 +1120,7 @@ def launch_setup(body: dict):
         d = progress.to_dict()
         d["scenario_id"] = scenario_id
         d["scenario_name"] = scenario_name
-        _deploy_progress[deployment_id] = d
+        _deploy_progress.set(deployment_id, d)
 
     def _run():
         # Stop existing instance for this scenario if running
@@ -1212,22 +1219,11 @@ def launch_setup(body: dict):
             logger.exception("Failed to start instance for %s: %s", scenario_id, exc)
 
     def _on_position(position: int, total: int) -> None:
-        entry = _deploy_progress.get(deployment_id)
-        if not entry or entry.get("finished"):
-            return
-        steps = entry.get("steps") or []
-        if steps and steps[0].get("name") == "Queued":
-            steps[0] = _queued_step(position, total)
-        else:
-            entry["steps"] = [_queued_step(position, total)]
+        _deploy_progress.set_queue_position(deployment_id, position, total)
 
-    existing = _deploy_progress.get(deployment_id)
-    if not existing or existing.get("finished"):
-        _deploy_progress[deployment_id] = {
-            "finished": False, "error": "",
-            "scenario_id": scenario_id, "scenario_name": scenario_name,
-            "steps": [_queued_step(1, 1)],
-        }
+    _deploy_progress.start_queued(
+        deployment_id, scenario_id, scenario_name, only_if_idle=True
+    )
     accepted = op_queue.submit_deploy(deployment_id, _run, _on_position)
     if not accepted:
         logger.info("Launch for %s ignored (already active or queued)", deployment_id)
@@ -1257,9 +1253,7 @@ async def setup_progress(deployment_id: Optional[str] = None):
         # An explicit id never falls back to another deployment's progress.
         return _deploy_progress.get(deployment_id) or _unknown_progress(deployment_id)
     # No id: most recent progress entry
-    if _deploy_progress:
-        return list(_deploy_progress.values())[-1]
-    return {"finished": True, "error": "", "steps": []}
+    return _deploy_progress.latest() or dict(PROGRESS_IDLE)
 
 
 @app.get("/api/setup/active-deploys")
@@ -1274,17 +1268,17 @@ async def active_deploys():
     seen = set(ordered)
     # Anything in the progress map that isn't tracked by the queue (e.g., legacy
     # in-flight ops) gets appended at the end so we don't drop it.
-    extras = [d for d, p in _deploy_progress.items()
-              if not p.get("finished", True) and d not in seen]
+    active = _deploy_progress.in_progress()
+    extras = [d for d in active if d not in seen]
     return {
         "deployments": [
             {
                 "deployment_id": dep_id,
-                "scenario_id": _deploy_progress.get(dep_id, {}).get("scenario_id", dep_id),
-                "scenario_name": _deploy_progress.get(dep_id, {}).get("scenario_name", dep_id),
+                "scenario_id": active[dep_id].get("scenario_id", dep_id),
+                "scenario_name": active[dep_id].get("scenario_name", dep_id),
             }
             for dep_id in ordered + extras
-            if dep_id in _deploy_progress and not _deploy_progress[dep_id].get("finished", True)
+            if dep_id in active
         ]
     }
 
@@ -1334,7 +1328,7 @@ def teardown_setup(body: dict = {}):
 
 
 @app.post("/api/setup/stop-and-teardown")
-async def stop_and_teardown(body: dict = {}):
+def stop_and_teardown(body: dict = {}):
     """Stop generators and remove scenario artifacts from Elastic (async with progress)."""
     from elastic_config.deployer import ScenarioDeployer
 
@@ -1349,12 +1343,11 @@ async def stop_and_teardown(body: dict = {}):
     # entry so the UI stops polling.
     if op_queue.cancel_deploy(deployment_id):
         logger.info("Cancelled queued deploy %s on teardown request", deployment_id)
-        dep = _deploy_progress.get(deployment_id)
-        if dep:
-            dep["finished"] = True
-            dep["error"] = "Cancelled before deployment started"
+        _deploy_progress.mark_finished(
+            deployment_id, "Cancelled before deployment started"
+        )
         _purge_deployment_records(deployment_id)
-        _teardown_progress[deployment_id] = {"finished": True, "error": "", "steps": []}
+        _teardown_progress.set(deployment_id, dict(PROGRESS_IDLE))
         return {"status": "cancelled", "deployment_id": deployment_id}
 
     inst = registry.remove(deployment_id)
@@ -1377,7 +1370,7 @@ async def stop_and_teardown(body: dict = {}):
             d = progress.to_dict()
             d["scenario_id"] = scenario_id
             d["scenario_name"] = scenario_name
-            _teardown_progress[deployment_id] = d
+            _teardown_progress.set(deployment_id, d)
 
         def _run_teardown():
             try:
@@ -1389,20 +1382,9 @@ async def stop_and_teardown(body: dict = {}):
             _purge_deployment_records(deployment_id)
 
         def _on_position(position: int, total: int) -> None:
-            entry = _teardown_progress.get(deployment_id)
-            if not entry or entry.get("finished"):
-                return
-            steps = entry.get("steps") or []
-            if steps and steps[0].get("name") == "Queued":
-                steps[0] = _queued_step(position, total)
-            else:
-                entry["steps"] = [_queued_step(position, total)]
+            _teardown_progress.set_queue_position(deployment_id, position, total)
 
-        _teardown_progress[deployment_id] = {
-            "finished": False, "error": "",
-            "scenario_id": scenario_id, "scenario_name": scenario_name,
-            "steps": [_queued_step(1, 1)],
-        }
+        _teardown_progress.start_queued(deployment_id, scenario_id, scenario_name)
         op_queue.submit_teardown(deployment_id, _run_teardown, _on_position)
         return {"status": "stopping", "deployment_id": deployment_id}
 
@@ -1413,7 +1395,7 @@ async def stop_and_teardown(body: dict = {}):
         except Exception as exc:
             logger.warning("Error stopping deployment %s: %s", deployment_id, exc)
     _purge_deployment_records(deployment_id)
-    _teardown_progress[deployment_id] = {"finished": True, "error": "", "steps": []}
+    _teardown_progress.set(deployment_id, dict(PROGRESS_IDLE))
     return {"status": "stopping", "deployment_id": deployment_id}
 
 
@@ -1422,9 +1404,7 @@ async def teardown_progress(deployment_id: Optional[str] = None):
     """Return current teardown progress."""
     if deployment_id:
         return _teardown_progress.get(deployment_id) or _unknown_progress(deployment_id)
-    if _teardown_progress:
-        return list(_teardown_progress.values())[-1]
-    return {"finished": True, "error": "", "steps": []}
+    return _teardown_progress.latest() or dict(PROGRESS_IDLE)
 
 
 @app.get("/api/setup/active-teardowns")
@@ -1437,17 +1417,17 @@ async def active_teardowns():
     """
     ordered = op_queue.list_ordered("teardown")
     seen = set(ordered)
-    extras = [d for d, p in _teardown_progress.items()
-              if not p.get("finished", True) and d not in seen]
+    active = _teardown_progress.in_progress()
+    extras = [d for d in active if d not in seen]
     return {
         "teardowns": [
             {
                 "deployment_id": dep_id,
-                "scenario_id": _teardown_progress.get(dep_id, {}).get("scenario_id", dep_id),
-                "scenario_name": _teardown_progress.get(dep_id, {}).get("scenario_name", dep_id),
+                "scenario_id": active[dep_id].get("scenario_id", dep_id),
+                "scenario_name": active[dep_id].get("scenario_name", dep_id),
             }
             for dep_id in ordered + extras
-            if dep_id in _teardown_progress and not _teardown_progress[dep_id].get("finished", True)
+            if dep_id in active
         ]
     }
 

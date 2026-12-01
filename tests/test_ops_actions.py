@@ -392,3 +392,124 @@ def test_resolve_after_expiry_applies_effects_once():
     assert ctl.resolve(2, force=True)["status"] == "resolved"
     assert ctl.get_platform_state()["fixes"][0]["channel"] == 2
     assert ctl.resolve(2, force=True)["status"] == "already_standby"
+
+
+# ── Contexts: several deployments behind one API ─────────────────────────
+
+
+NO_RESTART = ops_profile.resolve({"extends": ["kubernetes", "aws-cloudtrail"], "verbs": {"restart": None}})
+
+
+def _named(dep_id, name, profile=K8S):
+    inst = FakeInstance()
+    inst.deployment_id = dep_id
+    inst.scenario_name = name
+    inst.ctx.scenario.ops_profile = profile
+    return inst
+
+
+@pytest.fixture
+def two(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app import main
+
+    insts = {"k8splatform": _named("k8splatform", "Kubernetes Platform Operations"),
+             "banking": _named("banking", "Retail Banking Platform", NO_RESTART)}
+    monkeypatch.setattr(main.registry, "get", insts.get)
+    monkeypatch.setattr(main.registry, "all_instances", lambda: dict(insts))
+    return TestClient(main.app), insts
+
+
+DNS_FIX = ["rollback", "configmap/coredns", "-n", "kube-system", "--to-revision", "42"]
+
+
+def test_context_inferred_from_active_fault(two):
+    c, insts = two
+    insts["banking"].trigger_channel(1)
+    r = c.post("/api/ops/actions", json={"argv": DNS_FIX})
+    assert r.status_code == 200 and r.json()["context"] == "banking"
+    assert insts["banking"].chaos_controller.get_channel_status(1)["state"] == STANDBY
+
+
+def test_context_inferred_from_the_only_profile_that_accepts_the_verb(two):
+    c, insts = two
+    r = c.post("/api/ops/actions", json={"argv": ["restart", "deployment/coredns", "-n", "kube-system"]})
+    assert r.status_code == 200 and r.json()["context"] == "k8splatform"
+
+
+def test_ambiguous_context_is_refused_and_applies_nothing(two):
+    c, insts = two
+    for inst in insts.values():
+        inst.trigger_channel(1)
+    r = c.post("/api/ops/actions", json={"argv": DNS_FIX})
+    assert r.status_code == 400 and "--context" in r.json()["error"]
+    assert [x["name"] for x in r.json()["contexts"]] == ["banking", "k8splatform"]
+    for inst in insts.values():
+        assert inst.chaos_controller.get_channel_status(1)["state"] == ACTIVE
+        assert _drain(inst) == []
+    # Nothing active anywhere and both accept it: still ambiguous.
+    r = c.post("/api/ops/actions", json={"argv": ["run", "job/x"]})
+    assert r.status_code == 400 and r.json()["contexts"]
+
+
+def test_unknown_command_everywhere_reports_the_command_error(two):
+    c, _ = two
+    r = c.post("/api/ops/actions", json={"argv": ["frobnicate", "x"]})
+    assert r.status_code == 400 and "unknown command" in r.json()["error"]
+
+
+def test_explicit_context_in_body_argv_and_command_string(two):
+    c, insts = two
+    for inst in insts.values():
+        inst.trigger_channel(1)
+    r = c.post("/api/ops/actions", json={"argv": ["--context", "k8splatform", *DNS_FIX]})
+    assert r.status_code == 200 and r.json()["context"] == "k8splatform"
+    assert insts["k8splatform"].chaos_controller.get_channel_status(1)["state"] == STANDBY
+    assert insts["banking"].chaos_controller.get_channel_status(1)["state"] == ACTIVE
+    r = c.post("/api/ops/actions", json={
+        "command": "opsctl --context banking rollback configmap/coredns -n kube-system --to-revision=42"})
+    assert r.status_code == 200 and r.json()["context"] == "banking"
+    assert insts["banking"].chaos_controller.get_channel_status(1)["state"] == STANDBY
+    r = c.post("/api/ops/actions", json={"argv": DNS_FIX, "deployment_id": "nope"})
+    assert r.status_code == 404 and r.json()["contexts"]
+    r = c.post("/api/ops/actions", json={"argv": [*DNS_FIX, "--context"]})
+    assert r.status_code == 400 and "--context" in r.json()["error"]  # no name given
+
+
+def test_profile_flags_ambiguity(two):
+    c, _ = two
+    body = c.get("/api/ops/profile").json()
+    assert body["ambiguous"] is True and len(body["contexts"]) == 2
+    body = c.get("/api/ops/profile?deployment_id=banking").json()
+    assert "ambiguous" not in body and body["context"] == "banking"
+
+
+def test_single_deployment_unchanged(client):
+    c, inst = client
+    inst.trigger_channel(1)
+    r = c.post("/api/ops/actions", json={"argv": DNS_FIX})
+    assert r.status_code == 200 and r.json()["context"] == "dep-1"
+    assert "ambiguous" not in c.get("/api/ops/profile").json()
+
+
+def test_split_context_keeps_the_rest():
+    assert ops.split_context(["--context=a", "run", "job/x"]) == ("a", ["run", "job/x"])
+    assert ops.split_context("opsctl --context a run job/x") == ("a", "opsctl run job/x")
+    assert ops.split_context(["run", "job/x"]) == (None, ["run", "job/x"])
+
+
+def test_runbook_commands_carry_their_context():
+    from elastic_config.deployer_kb import _remediation_fact
+
+    raw = REGISTRY[2]["remediation_command"]
+    fact = _remediation_fact({"remediation_command": raw}, "k8splatform")
+    lines = [ln for ln in fact.splitlines() if ln.startswith("opsctl")]
+    assert lines == ["opsctl --context k8splatform restore iam-policy/cert-manager-route53 --version v3",
+                     "opsctl --context k8splatform renew certificate --all -n tenant-edge --not-ready"]
+    # What the runbook shows, minus --context, still matches the channel's own lines.
+    expected = ops.expected_commands(raw, K8S)
+    for line, exp in zip(lines, expected):
+        _, stripped = ops.split_context(line)
+        assert ops.matches(ops.parse_command(stripped, K8S), exp)
+    assert "--context" not in _remediation_fact({"remediation_command": raw})

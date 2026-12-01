@@ -533,10 +533,19 @@ class PlatformMixin:
             (f"{self._NIGHTSHIFT_SA_STATUS_PATH}/_enable", {"serviceAccountIds": ids}),
             ("/internal/nightshift/onboarding/enable", None),
         ):
-            resp = _retry_http(
-                lambda: client.post(f"{self.kibana_url}{path}", headers=headers, json=body),
-                label=f"POST {path}",
-            )
+            # On a new project Kibana can answer _enable with HTTP 500 "Agent
+            # nightshift.investigation not found" for a minute or so, until the built-in
+            # agent is registered. Wait that out; other failures still get _retry_http's
+            # short backoff.
+            for _ in range(self._NIGHTSHIFT_AGENT_ATTEMPTS):
+                resp = _retry_http(
+                    lambda: client.post(f"{self.kibana_url}{path}", headers=headers, json=body),
+                    label=f"POST {path}",
+                )
+                if resp is None or resp.status_code < 500 or "not found" not in resp.text:
+                    break
+                logger.info("POST %s: the Nightshift agent is not registered yet; retrying", path)
+                time.sleep(self._NIGHTSHIFT_AGENT_DELAY)
             if resp is None or resp.status_code >= 300:
                 detail = f"HTTP {resp.status_code}" if resp is not None else "no response"
                 errors.append(f"enable nightshift ({path.rsplit('/', 2)[-2]} {detail})")

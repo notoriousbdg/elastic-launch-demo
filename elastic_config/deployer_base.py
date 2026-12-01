@@ -58,24 +58,28 @@ class StepIdx(IntEnum):
     Using an enum prevents the magic-number drift that broke _ecs_log_backfill's
     docstring (it said "step 14" but returned 15).
     """
+    # Phase A, "dashboard": enough for the green platform dashboard.
     CONNECTIVITY_CHECK   = 0
     ES_URL               = 1
     OTLP_ENDPOINT        = 2
     CLEANUP              = 3
     PLATFORM_SETTINGS    = 4
-    APM_ROLLUP           = 5
-    WORKFLOWS            = 6
-    KNOWLEDGE_BASE       = 7
-    AI_TOOLS             = 8
-    AI_AGENT             = 9
-    STREAM_CREATE        = 10
-    KNOWLEDGE_INDICATORS = 11
-    SIGNIFICANT_EVENTS   = 12
-    DATA_VIEWS           = 13
-    DASHBOARDS           = 14
-    ALERT_RULES          = 15
-    ECS_LOG_BACKFILL     = 16
-    APM_ANOMALY          = 17
+    STREAM_CREATE        = 5
+    DATA_VIEWS           = 6
+    DASHBOARDS           = 7
+    # Phase B, "investigation": what a fault's alert, Nightshift investigation and
+    # RCA workflow need.
+    WORKFLOWS            = 8
+    KNOWLEDGE_BASE       = 9
+    AI_TOOLS             = 10
+    AI_AGENT             = 11
+    KNOWLEDGE_INDICATORS = 12
+    SIGNIFICANT_EVENTS   = 13
+    ALERT_RULES          = 14
+    # Phase C: history, ML, SLOs and package assets. No fault needs them.
+    APM_ROLLUP           = 15
+    APM_ANOMALY          = 16
+    ECS_LOG_BACKFILL     = 17
     LOGS_ML_JOBS         = 18
     SLOS                 = 19
     INTEGRATIONS         = 20
@@ -91,6 +95,19 @@ class DeployStep:
     detail: str = ""
     items_total: int = 0
     items_done: int = 0
+    # Wall-clock times (time.time()) set by stamp_times(): when the step was first
+    # seen running, and when it was first seen ok/failed/skipped.
+    started_at: Optional[float] = None
+    finished_at: Optional[float] = None
+
+    @property
+    def duration_s(self) -> Optional[float]:
+        if self.started_at is None or self.finished_at is None:
+            return None
+        return round(self.finished_at - self.started_at, 1)
+
+
+_TERMINAL_STEP_STATUSES = ("ok", "failed", "skipped")
 
 
 @dataclass
@@ -99,12 +116,45 @@ class DeployProgress:
     finished: bool = False
     error: str = ""
     otlp_endpoint: str = ""
+    started_at: Optional[float] = None
+    finished_at: Optional[float] = None
+    # Deploy phases that are done (#5161). A phase's steps have all run, so the
+    # Instruqt track can open a challenge before the whole deploy has finished:
+    #   dashboard      the platform dashboard works (generators, stream, data views)
+    #   investigation  a triggered fault gets its alert, Nightshift investigation
+    #                  and RCA workflow (workflows, wiki runbooks, agent, rules)
+    # `finished` still means every step has run.
+    phases: dict[str, bool] = field(
+        default_factory=lambda: {"dashboard": False, "investigation": False}
+    )
+
+    def stamp_times(self, now: Optional[float] = None) -> None:
+        """Record when each step starts and ends, from its current status.
+
+        Called on every progress notification, so the step methods don't need to
+        track time themselves.  A step that goes straight from pending to a final
+        status between two notifications gets a zero duration.
+        """
+        now = time.time() if now is None else now
+        for s in self.steps:
+            if s.status == "running" and s.started_at is None:
+                s.started_at = now
+            elif s.status in _TERMINAL_STEP_STATUSES and s.finished_at is None:
+                if s.started_at is None:
+                    s.started_at = now
+                s.finished_at = now
 
     def to_dict(self) -> dict:
+        total = None
+        if self.started_at is not None and self.finished_at is not None:
+            total = round(self.finished_at - self.started_at, 1)
         return {
             "finished": self.finished,
             "error": self.error,
             "otlp_endpoint": self.otlp_endpoint,
+            "started_at": self.started_at,
+            "duration_s": total,
+            "phases": dict(self.phases),
             "steps": [
                 {
                     "name": s.name,
@@ -112,6 +162,8 @@ class DeployProgress:
                     "detail": s.detail,
                     "items_total": s.items_total,
                     "items_done": s.items_done,
+                    "started_at": s.started_at,
+                    "duration_s": s.duration_s,
                 }
                 for s in self.steps
             ],

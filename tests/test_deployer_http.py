@@ -475,6 +475,50 @@ def test_enable_nightshift_reuses_existing_accounts():
     assert json.loads(enable.content)["serviceAccountIds"]["agent"] == "sa-agent"
 
 
+def test_enable_nightshift_waits_for_the_agent_to_register(monkeypatch):
+    # A new project answers _enable with 500 "Agent ... not found" until Kibana has
+    # registered the investigation agent (seen on Instruqt, 2026-12-01).
+    monkeypatch.setattr("elastic_config.deployer_base.time.sleep", lambda *_a, **_k: None)
+    monkeypatch.setattr("elastic_config.deployer_platform.time.sleep", lambda *_a, **_k: None)
+    seen: list[httpx.Request] = []
+    host, inner = _enable_host(seen)
+    not_found = {"statusCode": 500, "message": "Agent nightshift.investigation not found"}
+    rejections = {"left": 6}   # more than one _retry_http round (4 attempts)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/service_account/_enable") and rejections["left"]:
+            rejections["left"] -= 1
+            seen.append(request)
+            return httpx.Response(500, json=not_found)
+        return inner.handle_request(request)
+
+    configured: list[str] = []
+    errors: list[str] = []
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        host._enable_nightshift_serverless(client, configured, errors)
+    assert len([r for r in seen if r.url.path.endswith("/service_account/_enable")]) == 7
+    assert configured == ["Nightshift enabled"] and errors == []
+
+
+def test_enable_nightshift_gives_up_on_other_server_errors(monkeypatch):
+    monkeypatch.setattr("elastic_config.deployer_base.time.sleep", lambda *_a, **_k: None)
+    monkeypatch.setattr("elastic_config.deployer_platform.time.sleep", lambda *_a, **_k: None)
+    seen: list[httpx.Request] = []
+    host, inner = _enable_host(seen)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/service_account/_enable"):
+            seen.append(request)
+            return httpx.Response(500, json={"message": "boom"})
+        return inner.handle_request(request)
+
+    errors: list[str] = []
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        host._enable_nightshift_serverless(client, [], errors)
+    assert len([r for r in seen if r.url.path.endswith("/service_account/_enable")]) == 4
+    assert errors and "HTTP 500" in errors[0]
+
+
 def test_enable_nightshift_skips_when_already_enabled():
     seen: list[httpx.Request] = []
     host, transport = _enable_host(seen, status={
