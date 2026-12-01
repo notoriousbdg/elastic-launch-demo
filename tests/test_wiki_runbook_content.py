@@ -124,7 +124,7 @@ def test_nightshift_context_is_neutral():
         "wiki_runbook_demo-", ""
     ).replace("(namespace demo)", "").replace("Demo Corp", "")
     assert not re.search(r"\b(demo|channels?|chaos|scenario)\b", body, re.IGNORECASE)
-    assert "Nightshift sandbox: this project" in text
+    assert '"Local Elasticsearch" connector' in text
     assert "FROM logs.otel.demo,logs.otel.demo.*" in text
     assert "body.text" in text
     assert "log attributes" in text

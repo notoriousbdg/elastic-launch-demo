@@ -1307,7 +1307,7 @@ The deployer is composed of mixins (`SloMixin`, `AlertingMixin`, `DashboardMixin
 | 1 | Derive Elasticsearch URL | `deployer.py` |
 | 2 | Derive OTLP endpoint | `deployer_otlp.py` |
 | 3 | Clean up old artifacts | `deployer.py` |
-| 4 | Configure platform settings (serverless: also the `launch-next-nightshift-es` External Elasticsearch sandbox connector, assigned to the `nightshift.investigation` agent so the sandbox can query through it) | `deployer_platform.py` |
+| 4 | Configure platform settings (serverless: also enables nightshift, with onboarding enable run as the project admin so Kibana creates the "Local Elasticsearch" connector the sandbox queries through; see elastic/pk-edu-tools#251) | `deployer_platform.py` |
 | 5 | Generate APM rollup data | `deployer_apm.py` |
 | 6 | Deploy workflows | `deployer_workflows.py` |
 | 7 | Index knowledge base (serverless: also one Nightshift Wiki runbook per channel and a `[launch-next:<ns>]` Nightshift custom context snippet; the step fails when the runbooks are not written) | `deployer_kb.py` |

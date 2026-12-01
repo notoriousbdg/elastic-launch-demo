@@ -327,8 +327,7 @@ class KbMixin:
             f"{self._nightshift_context_marker()} Environment: {self.scenario.scenario_name} "
             f"(namespace {self.ns}). Applies to alerts and errors from stream "
             f"{self._stream_name} only.\n"
-            f'- Query telemetry with the "Nightshift sandbox: this project" External '
-            f"Elasticsearch connector.\n"
+            f'- Query telemetry with the "Local Elasticsearch" connector.\n'
             f"- Logs: FROM {self._stream_name},{self._stream_name}.*. Error "
             f"signatures{example} are in body.text, severity in severity_text, and the service "
             f"in resource.attributes.service.name.\n"
