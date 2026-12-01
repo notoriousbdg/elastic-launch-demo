@@ -546,14 +546,21 @@ class PlatformMixin:
         auth = self._admin_basic_auth()
         for connector_id in ids:
             name = f"{self._LOCAL_ES_KEY_PREFIX}{connector_id}"
+            # Look the key up as its owner, the admin: an API key without manage_api_key
+            # (the Instruqt preset's) only sees its own keys and gets an empty list.
             resp = client.get(
-                f"{self.elastic_url}/_security/api_key", headers=_es_headers(self.api_key),
+                f"{self.elastic_url}/_security/api_key",
                 params={"name": name, "active_only": "true"},
+                **({"auth": auth} if auth is not None else {"headers": _es_headers(self.api_key)}),
             )
-            if resp.status_code >= 300:
-                logger.warning("Could not read the %s key: HTTP %s", name, resp.status_code)
+            keys = resp.json().get("api_keys", []) if resp.status_code < 300 else []
+            if not keys:
+                detail = f"HTTP {resp.status_code}" if resp.status_code >= 300 else "not found"
+                logger.warning("Could not read the %s key: %s", name, detail)
+                errors.append(f"nightshift local Elasticsearch key ({detail}); "
+                              "investigations may not read wired streams")
                 continue
-            for key in resp.json().get("api_keys", []):
+            for key in keys:
                 descriptors = key.get("role_descriptors") or {}
                 patterns = [n for rd in descriptors.values()
                             for ip in rd.get("indices", []) for n in ip.get("names", [])]

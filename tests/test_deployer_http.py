@@ -869,3 +869,32 @@ def test_local_es_key_without_logs_pattern_is_not_updated(monkeypatch):
     with httpx.Client(transport=transport) as client:
         host._widen_local_es_key(client, configured, errors)
     assert not _key_puts(seen) and configured == [] and errors == []
+
+
+def test_local_es_key_is_looked_up_as_the_admin(monkeypatch):
+    # The Instruqt preset's API key only sees its own keys: look the key up as its owner.
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, transport = _key_host(seen)
+    with httpx.Client(transport=transport) as client:
+        host._widen_local_es_key(client, [], [])
+    [get] = [r for r in seen if r.method == "GET" and r.url.path == "/_security/api_key"]
+    assert get.headers["authorization"].startswith("Basic ")
+
+
+def test_local_es_key_not_visible_is_an_error(monkeypatch):
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, inner = _key_host(seen)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/_security/api_key" and request.method == "GET":
+            seen.append(request)
+            return httpx.Response(200, json={"api_keys": []})
+        return inner.handle_request(request)
+
+    errors: list[str] = []
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        host._widen_local_es_key(client, [], errors)
+    assert not _key_puts(seen)
+    assert errors and "not found" in errors[0]
