@@ -384,11 +384,13 @@ class PlatformMixin:
         if "Nightshift sandbox secrets" in configured:
             return  # builds that still have sandbox secrets need no connector
         try:
-            # The investigation agent only accepts the connector once Nightshift is enabled.
+            # Onboarding enable creates the "Local Elasticsearch" connector the sandbox
+            # queries through; the demo adds no connector of its own.
             self._enable_nightshift_serverless(client, configured, errors)
-            self._configure_sandbox_connector_serverless(client, configured, errors)
+            self._widen_local_es_key(client, configured, errors)  # TEMPORARY, see there
+            self._remove_own_sandbox_connector(client)
         except (httpx.HTTPError, ValueError) as exc:
-            errors.append(f"nightshift sandbox connector ({exc.__class__.__name__})")
+            errors.append(f"enable nightshift ({exc.__class__.__name__})")
 
     # Nightshift's "Another Elastic deployment" credentials are sandbox secrets.  They
     # also exist on 9.6; this method can be reused there once it is tested on 9.6.
@@ -416,7 +418,7 @@ class PlatformMixin:
             for _ in range(self._SANDBOX_SECRETS_ATTEMPTS):
                 resp = client.get(url, headers=headers)
                 if resp.status_code == 404:
-                    logger.info("serverless: sandbox secrets route absent; using a sandbox connector")
+                    logger.info("serverless: sandbox secrets route absent; using nightshift's connector")
                     return
                 if resp.status_code >= 300:
                     last = f"HTTP {resp.status_code} reading secrets"
@@ -462,6 +464,174 @@ class PlatformMixin:
         "agent": "Runs Nightshift investigations, their sandbox tools and learning hooks. Created by Nightshift.",
         "automations": "Runs Nightshift automations, which start investigations. Created by Nightshift.",
     }
+    # Onboarding enable also gives the investigation agent a "Local Elasticsearch"
+    # connector, whose ES API key Kibana creates as the caller.  Elasticsearch refuses a
+    # derived key with privileges to an API-key caller, and Kibana only logs that and
+    # still answers 200 (elastic/pk-edu-tools#251).  So enable runs as the project's
+    # admin user (basic auth; seden and the Instruqt preset both return it), and the
+    # connector is checked afterwards instead of trusting the 200.
+    _ONBOARDING_ENABLE_PATH = "/internal/nightshift/onboarding/enable"
+    _LOCAL_ES_CONNECTOR_NAME = "Local Elasticsearch"
+
+    @staticmethod
+    def _admin_basic_auth() -> httpx.BasicAuth | None:
+        """The project admin's basic auth from the environment, or None.  Never logged."""
+        user = os.getenv("ELASTICSEARCH_USERNAME", "").strip()
+        password = os.getenv("ELASTICSEARCH_PASSWORD", "")
+        return httpx.BasicAuth(user, password) if user and password else None
+
+    def _post_nightshift(
+        self, client: httpx.Client, path: str, body: dict | None,
+        auth: httpx.BasicAuth | None = None,
+    ) -> httpx.Response | None:
+        """POST a nightshift enable call, with the deploy API key or, given `auth`, as the admin.
+
+        On a new project Kibana can answer with HTTP 500 "Agent nightshift.investigation
+        not found" for a minute or so, until the built-in agent is registered.  Wait that
+        out; other failures still get _retry_http's short backoff.
+        """
+        headers = _kibana_headers(self.api_key)
+        if auth is not None:
+            headers.pop("Authorization")
+        resp = None
+        for _ in range(self._NIGHTSHIFT_AGENT_ATTEMPTS):
+            resp = _retry_http(
+                lambda: client.post(
+                    f"{self.kibana_url}{path}", headers=headers, json=body,
+                    **({"auth": auth} if auth is not None else {}),
+                ),
+                label=f"POST {path}",
+            )
+            if resp is None or resp.status_code < 500 or "not found" not in resp.text:
+                break
+            logger.info("POST %s: the nightshift agent is not registered yet; retrying", path)
+            time.sleep(self._NIGHTSHIFT_AGENT_DELAY)
+        return resp
+
+    def _local_es_connector_ids(self, client: httpx.Client) -> list[str] | None:
+        """Ids of the "Local Elasticsearch" connectors; None if the list can't be read."""
+        resp = _retry_http(
+            lambda: client.get(
+                f"{self.kibana_url}/api/actions/connectors", headers=_kibana_headers(self.api_key),
+            ),
+            label="list connectors",
+        )
+        if resp is None or resp.status_code >= 300:
+            return None
+        return [c.get("id") for c in resp.json() if c.get("name") == self._LOCAL_ES_CONNECTOR_NAME]
+
+    def _has_local_es_connector(self, client: httpx.Client) -> bool | None:
+        """Whether the "Local Elasticsearch" connector exists; None if the list can't be read."""
+        ids = self._local_es_connector_ids(client)
+        return None if ids is None else bool(ids)
+
+    # TEMPORARY (remove once Kibana's fix ships): Kibana gives the "Local Elasticsearch"
+    # connector's API key the role nightshift_local_read on logs-*, metrics-*, traces-*.
+    # logs-* misses wired streams (logs, logs.otel.platform, ...), so every log query
+    # an investigation makes is refused with a 403 and it works from metrics and traces
+    # alone.  The key is owned by the user who enabled nightshift (the admin, see
+    # above) and only its owner can update it, in place: same id and secret, so the
+    # connector is untouched.  Detection makes this a no-op once the role covers
+    # wired streams, or once the key is no longer the admin's.
+    _LOCAL_ES_KEY_PREFIX = "nightshift-local-elasticsearch-"
+    _WIRED_STREAM_PROBE = "logs.otel.platform"
+
+    def _widen_local_es_key(
+        self, client: httpx.Client, configured: list[str], errors: list[str]
+    ) -> None:
+        """[serverless] Let the Local Elasticsearch key read wired streams, if it can't yet."""
+        from fnmatch import fnmatchcase
+
+        ids = self._local_es_connector_ids(client) or []
+        auth = self._admin_basic_auth()
+        for connector_id in ids:
+            name = f"{self._LOCAL_ES_KEY_PREFIX}{connector_id}"
+            resp = client.get(
+                f"{self.elastic_url}/_security/api_key", headers=_es_headers(self.api_key),
+                params={"name": name, "active_only": "true"},
+            )
+            if resp.status_code >= 300:
+                logger.warning("Could not read the %s key: HTTP %s", name, resp.status_code)
+                continue
+            for key in resp.json().get("api_keys", []):
+                descriptors = key.get("role_descriptors") or {}
+                patterns = [n for rd in descriptors.values()
+                            for ip in rd.get("indices", []) for n in ip.get("names", [])]
+                if any(fnmatchcase(self._WIRED_STREAM_PROBE, n) for n in patterns):
+                    continue  # already reads wired streams (Kibana's fix, or done before)
+                owner = key.get("username")
+                if auth is None or owner != os.getenv("ELASTICSEARCH_USERNAME", "").strip():
+                    errors.append("nightshift local Elasticsearch key cannot read wired streams "
+                                  "(logs.*); no admin credentials, or not the admin's key")
+                    continue
+                # Change only the logs-* name: every other role, index entry, pattern,
+                # privilege and field is sent back as Kibana made it, so patterns Kibana
+                # adds later are kept.  transient_metadata is response-only.
+                widened = {}
+                for role, rd in descriptors.items():
+                    rd = {k: v for k, v in rd.items() if k != "transient_metadata"}
+                    rd["indices"] = [
+                        {**ip, "names": [("logs*" if n == "logs-*" else n) for n in ip["names"]]}
+                        if "logs-*" in ip.get("names", []) else ip
+                        for ip in rd.get("indices", [])
+                    ]
+                    widened[role] = rd
+                if widened == {r: {k: v for k, v in rd.items() if k != "transient_metadata"}
+                               for r, rd in descriptors.items()}:
+                    logger.info("%s cannot read wired streams but has no logs-* to widen; left as is", name)
+                    continue
+                upd = client.put(
+                    f"{self.elastic_url}/_security/api_key/{key['id']}",
+                    headers={"Content-Type": "application/json"}, auth=auth,
+                    json={"role_descriptors": widened},
+                )
+                if upd.status_code < 300 and upd.json().get("updated") is not False:
+                    logger.info("serverless: nightshift local Elasticsearch key can now read "
+                                "wired streams (logs-* -> logs*)")
+                    configured.append("Nightshift local Elasticsearch key reads wired streams")
+                else:
+                    logger.warning("Widening the %s key failed: HTTP %s %s",
+                                   name, upd.status_code, upd.text[:300])
+                    errors.append(f"nightshift local Elasticsearch key (widen HTTP {upd.status_code})")
+
+    def _ensure_local_es_connector(
+        self, client: httpx.Client, configured: list[str], errors: list[str], *, repair: bool
+    ) -> None:
+        """Check nightshift's "Local Elasticsearch" connector exists after enable.
+
+        With `repair`, a missing connector gets one more onboarding enable as the admin:
+        the fix for a project that was enabled with an API key (the Instruqt preset does
+        that).  Enable is not idempotent (each call adds a connector and key), so it only
+        runs when the connector is missing.
+        """
+        present = self._has_local_es_connector(client)
+        if present is None:
+            logger.warning("Could not list connectors; local Elasticsearch connector not checked")
+            return
+        if present:
+            return
+        auth = self._admin_basic_auth()
+        if not repair or auth is None:
+            why = ("no ELASTICSEARCH_USERNAME/ELASTICSEARCH_PASSWORD, enable ran with the API key"
+                   if auth is None else "enable as the admin did not create it")
+            errors.append(f"nightshift local Elasticsearch connector missing ({why})")
+            return
+        logger.info("serverless: nightshift has no local Elasticsearch connector; "
+                    "enabling again as the project admin")
+        resp = self._post_nightshift(client, self._ONBOARDING_ENABLE_PATH, None, auth=auth)
+        if resp is None or resp.status_code >= 300:
+            detail = f"HTTP {resp.status_code}" if resp is not None else "no response"
+            errors.append(f"nightshift local Elasticsearch connector (enable as admin {detail})")
+            if resp is not None:
+                logger.warning("POST %s as admin failed: %s",
+                               self._ONBOARDING_ENABLE_PATH, resp.text[:300])
+            return
+        if not self._has_local_es_connector(client):
+            errors.append("nightshift local Elasticsearch connector missing "
+                          "(enable as the admin did not create it)")
+            return
+        logger.info("serverless: nightshift local Elasticsearch connector created")
+        configured.append("Nightshift local Elasticsearch connector")
 
     def _enable_nightshift_serverless(
         self, client: httpx.Client, configured: list[str], errors: list[str]
@@ -476,7 +646,10 @@ class PlatformMixin:
             if not st.get("serviceAccountsEnabled", True):
                 return
             if st.get("installed") and st.get("enabled") and st.get("bound"):
-                return  # already enabled
+                # Already enabled, e.g. by the Instruqt preset, which enables with an
+                # API key and so leaves out the local Elasticsearch connector.
+                self._ensure_local_es_connector(client, configured, errors, repair=True)
+                return
 
         accounts: list[dict] = []
         after = None
@@ -515,13 +688,12 @@ class PlatformMixin:
                 # Serverless service accounts live in UIAM and can only be created with a
                 # UIAM credential; the deploy API key is refused.  seden normally creates
                 # them first; a project made by a seden without the "uiam" block does not
-                # have them, so the UI button does it once and the connector watcher
-                # finishes the setup after that click.
+                # have them, so the UI button does it once.  That click runs as a user,
+                # so it also creates the "Local Elasticsearch" connector.
                 logger.info(
                     "serverless: Nightshift service accounts missing (seden did not create them); "
                     "needs the one-time 'Enable Elastic Nightshift' click"
                 )
-                self._nightshift_enable_pending = True
                 return
             if not created:
                 errors.append(f"enable nightshift (create {name} HTTP {resp.status_code})")
@@ -529,23 +701,23 @@ class PlatformMixin:
                 return
             ids[kind] = created
 
-        for path, body in (
-            (f"{self._NIGHTSHIFT_SA_STATUS_PATH}/_enable", {"serviceAccountIds": ids}),
-            ("/internal/nightshift/onboarding/enable", None),
+        admin = self._admin_basic_auth()
+        if admin is None:
+            logger.warning(
+                "serverless: no ELASTICSEARCH_USERNAME/ELASTICSEARCH_PASSWORD; enabling nightshift "
+                "with the API key, which leaves out the local Elasticsearch connector"
+            )
+        for path, body, auth in (
+            (f"{self._NIGHTSHIFT_SA_STATUS_PATH}/_enable", {"serviceAccountIds": ids}, None),
+            (self._ONBOARDING_ENABLE_PATH, None, admin),
         ):
-            # On a new project Kibana can answer _enable with HTTP 500 "Agent
-            # nightshift.investigation not found" for a minute or so, until the built-in
-            # agent is registered. Wait that out; other failures still get _retry_http's
-            # short backoff.
-            for _ in range(self._NIGHTSHIFT_AGENT_ATTEMPTS):
-                resp = _retry_http(
-                    lambda: client.post(f"{self.kibana_url}{path}", headers=headers, json=body),
-                    label=f"POST {path}",
-                )
-                if resp is None or resp.status_code < 500 or "not found" not in resp.text:
-                    break
-                logger.info("POST %s: the Nightshift agent is not registered yet; retrying", path)
-                time.sleep(self._NIGHTSHIFT_AGENT_DELAY)
+            resp = self._post_nightshift(client, path, body, auth=auth)
+            if auth is not None and resp is not None and resp.status_code in (401, 403):
+                # Wrong or rotated admin password: still enable with the API key; the
+                # connector check below reports what that leaves out.
+                logger.warning("POST %s as the admin got HTTP %s; retrying with the API key",
+                               path, resp.status_code)
+                resp = self._post_nightshift(client, path, body)
             if resp is None or resp.status_code >= 300:
                 detail = f"HTTP {resp.status_code}" if resp is not None else "no response"
                 errors.append(f"enable nightshift ({path.rsplit('/', 2)[-2]} {detail})")
@@ -554,117 +726,53 @@ class PlatformMixin:
                 return
         logger.info("serverless: Nightshift enabled (service accounts bound)")
         configured.append("Nightshift enabled")
+        # Enable just ran as the admin when it could, so a missing connector here is
+        # not fixed by running it again.
+        self._ensure_local_es_connector(client, configured, errors, repair=False)
 
-    # Newer builds drop sandbox secrets: Nightshift's sandbox queries data through
-    # connectors whose auth type supports the sandbox (sandbox_connector_types).
-    # Without one, investigations cannot run a single query.  One connector per
-    # project, shared by every scenario, so teardown leaves it in place.
-    _SANDBOX_CONNECTOR_ID = "launch-next-nightshift-es"
-    _SANDBOX_CONNECTOR_NAME = "Nightshift sandbox: this project"
-    _SANDBOX_CONNECTORS_PATH = "/internal/nightshift/sandbox_connectors"
-    _SANDBOX_CONNECTOR_TYPES_PATH = "/internal/nightshift/sandbox_connector_types"
+    # Builds before 2026-12 got the demo's own External Elasticsearch connector, made
+    # because enable with an API key silently left out "Local Elasticsearch"
+    # (elastic/pk-edu-tools#251).  Enable now runs as the admin, so that connector is a
+    # duplicate: unassign and delete it, but only once "Local Elasticsearch" exists, so
+    # the agent is never left without one.
+    _OLD_SANDBOX_CONNECTOR_ID = "launch-next-nightshift-es"
     _NIGHTSHIFT_AGENT_ID = "nightshift.investigation"
     _NIGHTSHIFT_AGENT_ATTEMPTS = 12
     _NIGHTSHIFT_AGENT_DELAY = 5.0
 
-    def _configure_sandbox_connector_serverless(
-        self, client: httpx.Client, configured: list[str], errors: list[str]
-    ) -> None:
-        """[serverless] Give Nightshift's sandbox an External Elasticsearch connector
-        to this project, authenticated with the deploy API key.  Values are never logged.
-        """
+    def _remove_own_sandbox_connector(self, client: httpx.Client) -> None:
+        """[serverless] Remove the demo's old sandbox connector, if any.  Never raises."""
         headers = _kibana_headers(self.api_key)
-        types = client.get(f"{self.kibana_url}{self._SANDBOX_CONNECTOR_TYPES_PATH}", headers=headers)
-        if types.status_code == 404:
-            return  # older build: sandbox secrets cover it
-        if types.status_code < 300 and not any(
-            t.get("id") == ".elasticsearch" for t in types.json().get("connector_types", [])
-        ):
-            errors.append("nightshift sandbox connector (.elasticsearch type not offered)")
-            return
-
-        connector_url = f"{self.kibana_url}/api/actions/connector/{self._SANDBOX_CONNECTOR_ID}"
-        body = {
-            "name": self._SANDBOX_CONNECTOR_NAME,
-            "config": {
-                "url": self.elastic_url,
-                "authType": "api_key_header",
-                "headerField": "Authorization",
-            },
-            "secrets": {
-                "authType": "api_key_header",
-                "Authorization": f"ApiKey {self.api_key}",
-            },
-        }
-        existing = _retry_http(
-            lambda: client.get(connector_url, headers=headers),
-            label="get sandbox connector",
-        )
-        if existing is not None and existing.status_code < 300:
-            resp = _retry_http(
-                lambda: client.put(connector_url, headers=headers, json=body),
-                label="update sandbox connector",
-            )
-        else:
-            resp = _retry_http(
-                lambda: client.post(
-                    connector_url, headers=headers,
-                    json={"connector_type_id": ".elasticsearch", **body},
-                ),
-                label="create sandbox connector",
-            )
-        if resp is None or resp.status_code >= 300:
-            detail = f"HTTP {resp.status_code}" if resp is not None else "no response"
-            if resp is not None:
-                logger.warning("Sandbox connector save failed: %s", resp.text[:300])
-            errors.append(f"nightshift sandbox connector ({detail})")
-            return
-
-        listed = client.get(f"{self.kibana_url}{self._SANDBOX_CONNECTORS_PATH}", headers=headers)
-        ids = (
-            {c.get("id") for c in listed.json().get("connectors", [])}
-            if listed.status_code < 300 else set()
-        )
-        if self._SANDBOX_CONNECTOR_ID not in ids:
-            errors.append("nightshift sandbox connector (saved but not offered to the sandbox)")
-            return
-
-        if getattr(self, "_nightshift_enable_pending", False):
-            self._watch_nightshift_enable()
-            configured.append("Nightshift sandbox connector (assigned once Nightshift is enabled)")
-            return
-        if self._assign_sandbox_connector(client, errors):
-            logger.info("serverless: Nightshift sandbox connector ready")
-            configured.append("Nightshift sandbox connector")
-
-    def _assign_sandbox_connector(self, client: httpx.Client, errors: list[str]) -> bool:
-        """Add the sandbox connector to the investigation agent.  Returns success."""
-        headers = _kibana_headers(self.api_key)
-        # Being offered is not enough: the sandbox only gets connectors assigned to the
-        # investigation agent (Nightshift settings > connectors does the same update).
-        agent_url = f"{self.kibana_url}/api/agent_builder/agents/{self._NIGHTSHIFT_AGENT_ID}"
-        for _ in range(self._NIGHTSHIFT_AGENT_ATTEMPTS):
+        old = self._OLD_SANDBOX_CONNECTOR_ID
+        connector_url = f"{self.kibana_url}/api/actions/connector/{old}"
+        try:
+            if client.get(connector_url, headers=headers).status_code == 404:
+                return
+            if not self._has_local_es_connector(client):
+                logger.info("serverless: keeping %s: nightshift has no local Elasticsearch connector", old)
+                return
+            agent_url = f"{self.kibana_url}/api/agent_builder/agents/{self._NIGHTSHIFT_AGENT_ID}"
             agent = client.get(agent_url, headers=headers)
             if agent.status_code < 300:
-                break
-            time.sleep(self._NIGHTSHIFT_AGENT_DELAY)  # installed by the enable step above
-        if agent.status_code >= 300:
-            errors.append(f"nightshift sandbox connector (agent HTTP {agent.status_code})")
-            return False
-        assigned = agent.json().get("configuration", {}).get("connector_ids") or []
-        if self._SANDBOX_CONNECTOR_ID not in assigned:
-            resp = _retry_http(
-                lambda: client.put(
-                    agent_url, headers=headers,
-                    json={"configuration": {"connector_ids": [*assigned, self._SANDBOX_CONNECTOR_ID]}},
-                ),
-                label="assign sandbox connector",
-            )
-            if resp is None or resp.status_code >= 300:
-                detail = f"HTTP {resp.status_code}" if resp is not None else "no response"
-                errors.append(f"nightshift sandbox connector (assign {detail})")
-                return False
-        return True
+                assigned = agent.json().get("configuration", {}).get("connector_ids") or []
+                if old in assigned:
+                    resp = _retry_http(
+                        lambda: client.put(
+                            agent_url, headers=headers,
+                            json={"configuration": {"connector_ids": [c for c in assigned if c != old]}},
+                        ),
+                        label="unassign old sandbox connector",
+                    )
+                    if resp is None or resp.status_code >= 300:
+                        logger.warning("Could not unassign %s from the nightshift agent", old)
+                        return
+            resp = client.delete(connector_url, headers=headers)
+            if resp.status_code < 300 or resp.status_code == 404:
+                logger.info("serverless: removed the old %s connector", old)
+            else:
+                logger.warning("Deleting %s failed: HTTP %s", old, resp.status_code)
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("Removing %s failed: %s", old, exc)
 
     # The onboarding page's second "Proceed" (Add data step): Nightshift looks at the
     # project's data for first investigations to suggest.  Once onboarding records
@@ -693,39 +801,6 @@ class PlatformMixin:
                 logger.warning("Nightshift onboarding suggestions HTTP %s: %s", resp.status_code, resp.text[:300])
         except (httpx.HTTPError, ValueError) as exc:
             logger.warning("Nightshift onboarding suggestions failed: %s", exc)
-
-    _NIGHTSHIFT_WATCH_INTERVAL = 30.0
-    _NIGHTSHIFT_WATCH_MAX = 12 * 3600.0
-
-    def _nightshift_enabled(self, client: httpx.Client) -> bool:
-        resp = client.get(
-            f"{self.kibana_url}{self._NIGHTSHIFT_SA_STATUS_PATH}", headers=_kibana_headers(self.api_key),
-        )
-        st = resp.json() if resp.status_code < 300 else {}
-        return bool(st.get("installed") and st.get("enabled") and st.get("bound"))
-
-    def _watch_nightshift_enable(self) -> None:
-        """Daemon thread: once someone clicks "Enable Elastic Nightshift", assign the
-        sandbox connector.  Returns immediately; never raises."""
-        def _worker():
-            deadline = time.monotonic() + self._NIGHTSHIFT_WATCH_MAX
-            with httpx.Client(timeout=60.0) as client:
-                while time.monotonic() < deadline:
-                    try:
-                        if self._nightshift_enabled(client):
-                            errors: list[str] = []
-                            if self._assign_sandbox_connector(client, errors):
-                                logger.info("Nightshift enabled: sandbox connector assigned")
-                            else:
-                                logger.warning("Nightshift enabled, connector assignment failed: %s", errors)
-                            return
-                    except (httpx.HTTPError, ValueError) as exc:
-                        logger.debug("Nightshift enable watcher: %s", exc)
-                    time.sleep(self._NIGHTSHIFT_WATCH_INTERVAL)
-            logger.warning("Nightshift was not enabled within 12h; sandbox connector not assigned")
-
-        threading.Thread(target=_worker, daemon=True, name="nightshift-enable-watch").start()
-        logger.info("Nightshift enable watcher: waiting for the one-time enable click")
 
     def _configure_cloud_settings(self, client: httpx.Client) -> tuple[list[str], list[str]]:
         """Use Elastic Cloud management API to set Kibana user settings.

@@ -263,111 +263,81 @@ def test_wiki_cleanup_skips_missing_pages(monkeypatch):
     assert not [r for r in seen if r.method == "DELETE"]
 
 
-# ── [serverless] Nightshift sandbox connector + custom context ───────────────
+# ── [serverless] the demo's old sandbox connector + custom context ──────────
 
 from elastic_config.deployer_platform import PlatformMixin  # noqa: E402
 
 
-def _platform_host(seen, *, exists=False, listed=True, types_status=200, assigned=()):
-    connector = f"/api/actions/connector/{PlatformMixin._SANDBOX_CONNECTOR_ID}"
+def _old_connector_host(seen, *, old_exists=True, local_es=True, assigned=None):
+    """Kibana with the demo's old sandbox connector (or not) and Local Elasticsearch (or not)."""
+    old = PlatformMixin._OLD_SANDBOX_CONNECTOR_ID
+    old_url = f"/api/actions/connector/{old}"
     agent = f"/api/agent_builder/agents/{PlatformMixin._NIGHTSHIFT_AGENT_ID}"
+    assigned = ["local-es", old] if assigned is None else list(assigned)
 
     def handle(request: httpx.Request) -> httpx.Response:
         seen.append(request)
         path = request.url.path
-        if path == PlatformMixin._SANDBOX_CONNECTOR_TYPES_PATH:
-            return httpx.Response(types_status, json={"connector_types": [{"id": ".elasticsearch"}]})
-        if path == connector and request.method == "GET":
-            return httpx.Response(200 if exists else 404, json={})
-        if path == PlatformMixin._SANDBOX_CONNECTORS_PATH:
-            ids = [PlatformMixin._SANDBOX_CONNECTOR_ID] if listed else []
-            return httpx.Response(200, json={"connectors": [{"id": i} for i in ids]})
+        if path == old_url and request.method == "GET":
+            return httpx.Response(200 if old_exists else 404, json={})
+        if path == "/api/actions/connectors":
+            return httpx.Response(200, json=[_LOCAL_ES] if local_es else [])
         if path == agent and request.method == "GET":
-            return httpx.Response(200, json={"configuration": {"connector_ids": list(assigned)}})
+            return httpx.Response(200, json={"configuration": {"connector_ids": assigned}})
         return httpx.Response(200, json={})
 
     host = PlatformMixin()
     host.kibana_url = "http://kibana.test"
-    host.elastic_url = "https://es.test"
     host.api_key = "plat-key"
-    return host, httpx.MockTransport(handle), connector
+    return host, httpx.MockTransport(handle), old_url
 
 
-def test_sandbox_connector_created_and_listed(monkeypatch):
-    monkeypatch.setattr("elastic_config.deployer_base.time.sleep", lambda *_a, **_k: None)
+def test_old_sandbox_connector_unassigned_and_deleted():
     seen: list[httpx.Request] = []
-    host, transport, connector = _platform_host(seen)
-    configured: list[str] = []
-    errors: list[str] = []
+    host, transport, old_url = _old_connector_host(seen)
     with httpx.Client(transport=transport) as client:
-        host._configure_sandbox_connector_serverless(client, configured, errors)
-
-    posts = [r for r in seen if r.method == "POST" and r.url.path == connector]
-    assert len(posts) == 1
-    body = json.loads(posts[0].content)
-    assert body["connector_type_id"] == ".elasticsearch"
-    assert body["config"]["url"] == "https://es.test"
-    assert body["secrets"]["Authorization"] == "ApiKey plat-key"
-    agent_puts = [r for r in seen if r.method == "PUT" and r.url.path.startswith("/api/agent_builder/")]
-    assert [json.loads(r.content) for r in agent_puts] == [
-        {"configuration": {"connector_ids": [PlatformMixin._SANDBOX_CONNECTOR_ID]}}
-    ]
-    assert configured == ["Nightshift sandbox connector"] and errors == []
+        host._remove_own_sandbox_connector(client)
+    [put] = [r for r in seen if r.method == "PUT"]
+    assert json.loads(put.content) == {"configuration": {"connector_ids": ["local-es"]}}
+    assert [r.url.path for r in seen if r.method == "DELETE"] == [old_url]
 
 
-def test_sandbox_connector_assignment_keeps_other_connectors(monkeypatch):
-    monkeypatch.setattr("elastic_config.deployer_base.time.sleep", lambda *_a, **_k: None)
+def test_old_sandbox_connector_kept_without_local_es():
+    # Never leave the investigation agent without a connector.
     seen: list[httpx.Request] = []
-    host, transport, _connector = _platform_host(seen, assigned=("github-1",))
+    host, transport, _old_url = _old_connector_host(seen, local_es=False)
     with httpx.Client(transport=transport) as client:
-        host._configure_sandbox_connector_serverless(client, [], [])
-    [put] = [r for r in seen if r.method == "PUT" and r.url.path.startswith("/api/agent_builder/")]
-    assert json.loads(put.content)["configuration"]["connector_ids"] == [
-        "github-1", PlatformMixin._SANDBOX_CONNECTOR_ID,
-    ]
+        host._remove_own_sandbox_connector(client)
+    assert not [r for r in seen if r.method in ("PUT", "DELETE")]
 
 
-def test_sandbox_connector_already_assigned_is_not_rewritten(monkeypatch):
-    monkeypatch.setattr("elastic_config.deployer_base.time.sleep", lambda *_a, **_k: None)
+def test_no_old_sandbox_connector_is_a_no_op():
     seen: list[httpx.Request] = []
-    host, transport, _connector = _platform_host(
-        seen, exists=True, assigned=(PlatformMixin._SANDBOX_CONNECTOR_ID,),
-    )
-    configured: list[str] = []
+    host, transport, old_url = _old_connector_host(seen, old_exists=False)
     with httpx.Client(transport=transport) as client:
-        host._configure_sandbox_connector_serverless(client, configured, [])
-    assert not [r for r in seen if r.method == "PUT" and r.url.path.startswith("/api/agent_builder/")]
-    assert configured == ["Nightshift sandbox connector"]
+        host._remove_own_sandbox_connector(client)
+    assert [(r.method, r.url.path) for r in seen] == [("GET", old_url)]
 
 
-def test_sandbox_connector_updated_when_present(monkeypatch):
-    monkeypatch.setattr("elastic_config.deployer_base.time.sleep", lambda *_a, **_k: None)
+def test_unassigned_old_sandbox_connector_is_just_deleted():
     seen: list[httpx.Request] = []
-    host, transport, connector = _platform_host(seen, exists=True)
+    host, transport, old_url = _old_connector_host(seen, assigned=["local-es"])
     with httpx.Client(transport=transport) as client:
-        host._configure_sandbox_connector_serverless(client, [], [])
-
-    puts = [r for r in seen if r.method == "PUT" and r.url.path == connector]
-    assert len(puts) == 1
-    assert "connector_type_id" not in json.loads(puts[0].content)
+        host._remove_own_sandbox_connector(client)
+    assert not [r for r in seen if r.method == "PUT"]
+    assert [r.url.path for r in seen if r.method == "DELETE"] == [old_url]
 
 
-def test_sandbox_connector_not_listed_is_an_error(monkeypatch):
-    monkeypatch.setattr("elastic_config.deployer_base.time.sleep", lambda *_a, **_k: None)
-    host, transport, _connector = _platform_host([], listed=False)
-    errors: list[str] = []
-    with httpx.Client(transport=transport) as client:
-        host._configure_sandbox_connector_serverless(client, [], errors)
-    assert errors and "not offered" in errors[0]
-
-
-def test_sandbox_connector_skipped_on_builds_without_route():
+def test_no_own_sandbox_connector_is_created(monkeypatch):
+    # The deploy path never writes a connector: only onboarding enable does.
+    _admin_env(monkeypatch)
     seen: list[httpx.Request] = []
-    host, transport, connector = _platform_host(seen, types_status=404)
-    errors: list[str] = []
+    host, transport = _enable_host(seen)
     with httpx.Client(transport=transport) as client:
-        host._configure_sandbox_connector_serverless(client, [], errors)
-    assert errors == [] and not [r for r in seen if r.url.path == connector]
+        host._enable_nightshift_serverless(client, [], [])
+        host._remove_own_sandbox_connector(client)
+    assert not [r for r in seen if r.method in ("POST", "PUT")
+                and r.url.path.startswith("/api/actions/connector")]
 
 
 def _context_host(monkeypatch, snippets):
@@ -418,14 +388,26 @@ def test_nightshift_context_teardown_removes_only_ours(monkeypatch):
     assert state["snippets"] == [{"text": "[launch-next:other] x"}]
 
 
-def _enable_host(seen, *, status=None, accounts=()):
+_LOCAL_ES = {"id": "local-es", "name": "Local Elasticsearch", "connector_type_id": ".elasticsearch"}
+
+
+def _enable_host(seen, *, status=None, accounts=(), connectors=None, connector_on_admin_enable=False):
+    """`connectors` is the connector list Kibana returns (default: has Local Elasticsearch).
+    With `connector_on_admin_enable`, a basic-auth onboarding enable adds the connector,
+    as Kibana does for a user caller."""
     status = status or {"serviceAccountsEnabled": True, "installed": True, "enabled": False, "bound": False}
+    listed = [_LOCAL_ES] if connectors is None else list(connectors)
 
     def handle(request: httpx.Request) -> httpx.Response:
         seen.append(request)
         path = request.url.path
         if path == PlatformMixin._NIGHTSHIFT_SA_STATUS_PATH:
             return httpx.Response(200, json=status)
+        if path == "/api/actions/connectors":
+            return httpx.Response(200, json=listed)
+        if (path == PlatformMixin._ONBOARDING_ENABLE_PATH and connector_on_admin_enable
+                and request.headers.get("authorization", "").startswith("Basic ")):
+            listed.append(_LOCAL_ES)
         if path == PlatformMixin._SERVICE_ACCOUNT_PATH and request.method == "GET":
             return httpx.Response(200, json={"serviceAccounts": list(accounts)})
         if path == PlatformMixin._SERVICE_ACCOUNT_PATH and request.method == "POST":
@@ -527,7 +509,8 @@ def test_enable_nightshift_skips_when_already_enabled():
     configured: list[str] = []
     with httpx.Client(transport=transport) as client:
         host._enable_nightshift_serverless(client, configured, [])
-    assert [r.url.path for r in seen] == [PlatformMixin._NIGHTSHIFT_SA_STATUS_PATH]
+    assert [r.url.path for r in seen] == [PlatformMixin._NIGHTSHIFT_SA_STATUS_PATH, "/api/actions/connectors"]
+    assert configured == []
     assert configured == []
 
 
@@ -550,50 +533,8 @@ def test_enable_nightshift_uiam_refusal_is_pending_not_an_error():
     errors: list[str] = []
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
         host._enable_nightshift_serverless(client, [], errors)
-    assert errors == [] and host._nightshift_enable_pending is True
+    assert errors == []
     assert not [r for r in seen if r.url.path.endswith("/_enable")]
-
-
-def test_pending_enable_starts_watcher_instead_of_failing(monkeypatch):
-    monkeypatch.setattr("elastic_config.deployer_base.time.sleep", lambda *_a, **_k: None)
-    seen: list[httpx.Request] = []
-    host, transport, _connector = _platform_host(seen)
-    host._nightshift_enable_pending = True
-    started: list[bool] = []
-    host._watch_nightshift_enable = lambda: started.append(True)
-    configured: list[str] = []
-    errors: list[str] = []
-    with httpx.Client(transport=transport) as client:
-        host._configure_sandbox_connector_serverless(client, configured, errors)
-    assert started == [True] and errors == []
-    assert configured == ["Nightshift sandbox connector (assigned once Nightshift is enabled)"]
-    assert not [r for r in seen if r.url.path.startswith("/api/agent_builder/")]
-
-
-def test_watcher_assigns_connector_once_enabled(monkeypatch):
-    seen: list[httpx.Request] = []
-    host, transport, _connector = _platform_host(seen)
-    states = iter([False, True])
-    host._nightshift_enabled = lambda _client: next(states)
-    monkeypatch.setattr("elastic_config.deployer_platform.time.sleep", lambda *_a: None)
-    monkeypatch.setattr(
-        "elastic_config.deployer_platform.httpx.Client",
-        lambda **kw: _REAL_CLIENT(transport=transport),
-    )
-
-    class _Inline:
-        def __init__(self, target, **_kw):
-            self._target = target
-
-        def start(self):
-            self._target()
-
-    monkeypatch.setattr("elastic_config.deployer_platform.threading.Thread", _Inline)
-    host._watch_nightshift_enable()
-    puts = [r for r in seen if r.method == "PUT" and r.url.path.startswith("/api/agent_builder/")]
-    assert [json.loads(r.content)["configuration"]["connector_ids"] for r in puts] == [
-        [PlatformMixin._SANDBOX_CONNECTOR_ID]
-    ]
 
 
 # ── [serverless] Nightshift onboarding: the Add data "Proceed" ────────────────
@@ -649,3 +590,282 @@ def test_onboarding_skips_builds_without_it():
     with httpx.Client(transport=transport) as client:
         host._start_nightshift_onboarding(client)
     assert _suggestion_posts(seen) == []
+
+
+# ── Local Elasticsearch connector (elastic/pk-edu-tools#251) ────────────────
+# Kibana creates the connector's ES API key as the caller; an API-key caller is refused
+# and Kibana still answers 200, so enable runs as the admin and the connector is checked.
+
+_ENABLED = {"serviceAccountsEnabled": True, "installed": True, "enabled": True, "bound": True}
+
+
+def _admin_env(monkeypatch, on=True):
+    if on:
+        monkeypatch.setenv("ELASTICSEARCH_USERNAME", "admin")
+        monkeypatch.setenv("ELASTICSEARCH_PASSWORD", "s3cret")
+    else:
+        monkeypatch.delenv("ELASTICSEARCH_USERNAME", raising=False)
+        monkeypatch.delenv("ELASTICSEARCH_PASSWORD", raising=False)
+
+
+def _onboarding(seen):
+    return [r for r in seen if r.url.path == PlatformMixin._ONBOARDING_ENABLE_PATH]
+
+
+def test_enable_nightshift_onboards_as_the_admin(monkeypatch):
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, transport = _enable_host(seen)
+    configured: list[str] = []
+    errors: list[str] = []
+    with httpx.Client(transport=transport) as client:
+        host._enable_nightshift_serverless(client, configured, errors)
+    [bind] = [r for r in seen if r.url.path.endswith("/service_account/_enable")]
+    assert bind.headers["authorization"] == "ApiKey plat-key"
+    [onboard] = _onboarding(seen)
+    assert onboard.headers["authorization"].startswith("Basic ")
+    assert onboard.headers["kbn-xsrf"] == "true"
+    assert configured == ["Nightshift enabled"] and errors == []
+
+
+def test_enable_nightshift_without_admin_reports_missing_connector(monkeypatch):
+    _admin_env(monkeypatch, on=False)
+    seen: list[httpx.Request] = []
+    host, transport = _enable_host(seen, connectors=[])
+    configured: list[str] = []
+    errors: list[str] = []
+    with httpx.Client(transport=transport) as client:
+        host._enable_nightshift_serverless(client, configured, errors)
+    [onboard] = _onboarding(seen)
+    assert onboard.headers["authorization"] == "ApiKey plat-key"
+    assert configured == ["Nightshift enabled"]
+    assert len(errors) == 1 and "local Elasticsearch connector missing" in errors[0]
+
+
+def test_enable_nightshift_does_not_repeat_admin_enable(monkeypatch):
+    # Enable as the admin answered 200 without a connector: running it again would
+    # only add duplicates if it ever works, so it is reported instead.
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, transport = _enable_host(seen, connectors=[])
+    errors: list[str] = []
+    with httpx.Client(transport=transport) as client:
+        host._enable_nightshift_serverless(client, [], errors)
+    assert len(_onboarding(seen)) == 1
+    assert errors and "local Elasticsearch connector missing" in errors[0]
+
+
+def test_already_enabled_with_api_key_is_repaired_as_the_admin(monkeypatch):
+    # The Instruqt preset enables nightshift with an API key: enabled, but no connector.
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, transport = _enable_host(seen, status=_ENABLED, connectors=[], connector_on_admin_enable=True)
+    configured: list[str] = []
+    errors: list[str] = []
+    with httpx.Client(transport=transport) as client:
+        host._enable_nightshift_serverless(client, configured, errors)
+    [onboard] = _onboarding(seen)
+    assert onboard.headers["authorization"].startswith("Basic ")
+    assert not [r for r in seen if r.url.path.endswith("/service_account/_enable")]
+    assert configured == ["Nightshift local Elasticsearch connector"] and errors == []
+
+
+def test_already_enabled_repair_that_creates_nothing_is_an_error(monkeypatch):
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, transport = _enable_host(seen, status=_ENABLED, connectors=[])
+    configured: list[str] = []
+    errors: list[str] = []
+    with httpx.Client(transport=transport) as client:
+        host._enable_nightshift_serverless(client, configured, errors)
+    assert len(_onboarding(seen)) == 1
+    assert configured == [] and errors and "missing" in errors[0]
+
+
+def test_already_enabled_without_admin_reports_missing_connector(monkeypatch):
+    _admin_env(monkeypatch, on=False)
+    seen: list[httpx.Request] = []
+    host, transport = _enable_host(seen, status=_ENABLED, connectors=[])
+    errors: list[str] = []
+    with httpx.Client(transport=transport) as client:
+        host._enable_nightshift_serverless(client, [], errors)
+    assert not _onboarding(seen)
+    assert errors and "ELASTICSEARCH_USERNAME" in errors[0]
+
+
+def test_unreadable_connector_list_does_not_trigger_enable(monkeypatch):
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, inner = _enable_host(seen, status=_ENABLED, connectors=[])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/actions/connectors":
+            seen.append(request)
+            return httpx.Response(403, json={})
+        return inner.handle_request(request)
+
+    errors: list[str] = []
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        host._enable_nightshift_serverless(client, [], errors)
+    assert not _onboarding(seen) and errors == []
+
+
+def test_rejected_admin_falls_back_to_the_api_key(monkeypatch):
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, inner = _enable_host(seen, connectors=[])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if (request.url.path == PlatformMixin._ONBOARDING_ENABLE_PATH
+                and request.headers["authorization"].startswith("Basic ")):
+            seen.append(request)
+            return httpx.Response(401, json={})
+        return inner.handle_request(request)
+
+    configured: list[str] = []
+    errors: list[str] = []
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        host._enable_nightshift_serverless(client, configured, errors)
+    assert [r.headers["authorization"].split()[0] for r in _onboarding(seen)] == ["Basic", "ApiKey"]
+    assert configured == ["Nightshift enabled"]
+    assert len(errors) == 1 and "local Elasticsearch connector missing" in errors[0]
+
+
+# ── TEMPORARY: widen the Local Elasticsearch key to wired streams ───────────
+# Kibana gives the key logs-*, which misses logs.otel.platform; remove these tests
+# with _widen_local_es_key once Kibana's fix ships.
+
+def _key_host(seen, *, names=("logs-*", "metrics-*", "traces-*"), owner="admin", put_status=200,
+              descriptors=None):
+    key = {
+        "id": "key-1", "name": "nightshift-local-elasticsearch-local-es", "username": owner,
+        "role_descriptors": descriptors or {"nightshift_local_read": {
+            "cluster": [], "indices": [{"names": list(names),
+                                        "privileges": ["read", "view_index_metadata"],
+                                        "allow_restricted_indices": False}],
+            "transient_metadata": {"enabled": True},
+        }},
+    }
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        path = request.url.path
+        if path == "/api/actions/connectors":
+            return httpx.Response(200, json=[_LOCAL_ES])
+        if path == "/_security/api_key" and request.method == "GET":
+            assert request.url.params["name"] == key["name"]
+            return httpx.Response(200, json={"api_keys": [key]})
+        if path == "/_security/api_key/key-1" and request.method == "PUT":
+            return httpx.Response(put_status, json={"updated": put_status < 300})
+        return httpx.Response(200, json={})
+
+    host = PlatformMixin()
+    host.kibana_url = "http://kibana.test"
+    host.elastic_url = "https://es.test"
+    host.api_key = "plat-key"
+    return host, httpx.MockTransport(handle)
+
+
+def _key_puts(seen):
+    return [r for r in seen if r.method == "PUT" and r.url.path.startswith("/_security/api_key/")]
+
+
+def test_local_es_key_widened_to_wired_streams_as_admin(monkeypatch):
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, transport = _key_host(seen)
+    configured: list[str] = []
+    errors: list[str] = []
+    with httpx.Client(transport=transport) as client:
+        host._widen_local_es_key(client, configured, errors)
+    [put] = _key_puts(seen)
+    assert put.headers["authorization"].startswith("Basic ")
+    role = json.loads(put.content)["role_descriptors"]["nightshift_local_read"]
+    assert role["indices"][0]["names"] == ["logs*", "metrics-*", "traces-*"]
+    assert role["indices"][0]["privileges"] == ["read", "view_index_metadata"]
+    assert "transient_metadata" not in role
+    assert configured == ["Nightshift local Elasticsearch key reads wired streams"] and errors == []
+
+
+def test_local_es_key_left_alone_once_it_reads_wired_streams(monkeypatch):
+    # Kibana's fix (or an earlier deploy) already covers logs.otel.platform: no-op.
+    _admin_env(monkeypatch)
+    for names in (("logs*", "metrics-*", "traces-*"), ("logs-*", "logs.*", "metrics-*")):
+        seen: list[httpx.Request] = []
+        host, transport = _key_host(seen, names=names)
+        configured: list[str] = []
+        errors: list[str] = []
+        with httpx.Client(transport=transport) as client:
+            host._widen_local_es_key(client, configured, errors)
+        assert not _key_puts(seen) and configured == [] and errors == []
+
+
+def test_local_es_key_of_another_owner_is_reported_not_touched(monkeypatch):
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, transport = _key_host(seen, owner="_nightshift_service")
+    errors: list[str] = []
+    with httpx.Client(transport=transport) as client:
+        host._widen_local_es_key(client, [], errors)
+    assert not _key_puts(seen)
+    assert errors and "cannot read wired streams" in errors[0]
+
+
+def test_local_es_key_without_admin_is_reported_not_touched(monkeypatch):
+    _admin_env(monkeypatch, on=False)
+    seen: list[httpx.Request] = []
+    host, transport = _key_host(seen)
+    errors: list[str] = []
+    with httpx.Client(transport=transport) as client:
+        host._widen_local_es_key(client, [], errors)
+    assert not _key_puts(seen) and errors
+
+
+def test_local_es_key_update_refused_is_an_error(monkeypatch):
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, transport = _key_host(seen, put_status=403)
+    configured: list[str] = []
+    errors: list[str] = []
+    with httpx.Client(transport=transport) as client:
+        host._widen_local_es_key(client, configured, errors)
+    assert configured == [] and errors == ["nightshift local Elasticsearch key (widen HTTP 403)"]
+
+
+def test_local_es_key_widening_changes_only_the_logs_name(monkeypatch):
+    # Kibana may add patterns, entries, roles or fields: all of it is sent back as is.
+    _admin_env(monkeypatch)
+    descriptors = {
+        "nightshift_local_read": {
+            "cluster": ["monitor"],
+            "indices": [
+                {"names": ["traces-*", "logs-*", "apm-*", "metrics-*"], "privileges": ["read"],
+                 "allow_restricted_indices": False, "field_security": {"grant": ["*"]}},
+                {"names": [".kibana-observability-ai-assistant-kb-*"], "privileges": ["read"]},
+            ],
+            "metadata": {"managed_by": "kibana"},
+            "transient_metadata": {"enabled": True},
+        },
+        "nightshift_extra": {"cluster": [], "indices": [{"names": ["profiling-*"], "privileges": ["read"]}]},
+    }
+    seen: list[httpx.Request] = []
+    host, transport = _key_host(seen, descriptors=descriptors)
+    with httpx.Client(transport=transport) as client:
+        host._widen_local_es_key(client, [], [])
+    [put] = _key_puts(seen)
+    sent = json.loads(put.content)["role_descriptors"]
+    expected = json.loads(json.dumps(descriptors))
+    del expected["nightshift_local_read"]["transient_metadata"]
+    expected["nightshift_local_read"]["indices"][0]["names"] = ["traces-*", "logs*", "apm-*", "metrics-*"]
+    assert sent == expected
+
+
+def test_local_es_key_without_logs_pattern_is_not_updated(monkeypatch):
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, transport = _key_host(seen, names=("logs-generic-*", "metrics-*"))
+    configured: list[str] = []
+    errors: list[str] = []
+    with httpx.Client(transport=transport) as client:
+        host._widen_local_es_key(client, configured, errors)
+    assert not _key_puts(seen) and configured == [] and errors == []
