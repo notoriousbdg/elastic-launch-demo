@@ -217,6 +217,20 @@ steps:
         Alert (JSON):
         {{ inputs.payload | json }}
 
+  - name: share_rca_conversation
+    type: kibana.request
+    if: "${{ steps.claim_alert.output.result == 'created' }}"
+    on-failure:
+      continue: true
+    with:
+      method: PUT
+      path: "/api/agent_builder/conversations/{{ steps.run_rca.output.conversation_id }}/access_control"
+      headers:
+        kbn-xsrf: "true"
+      body:
+        access_mode: public
+        entries: []
+
   - name: create_case_title
     type: ai.agent
     agent-id: __AGENT_ID__

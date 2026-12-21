@@ -525,24 +525,37 @@ class PlatformMixin:
         ids = self._local_es_connector_ids(client)
         return None if ids is None else bool(ids)
 
-    # TEMPORARY (remove once Kibana's fix ships): Kibana gives the "Local Elasticsearch"
-    # connector's API key the role nightshift_local_read on logs-*, metrics-*, traces-*.
-    # logs-* misses wired streams (logs, logs.otel.platform, ...), so every log query
-    # an investigation makes is refused with a 403 and it works from metrics and traces
-    # alone.  The key is owned by the user who enabled nightshift (the admin, see
-    # above) and only its owner can update it, in place: same id and secret, so the
-    # connector is untouched.  Detection makes this a no-op once the role covers
-    # wired streams, or once the key is no longer the admin's.
+    # Kibana gives the "Local Elasticsearch" connector's API key the role
+    # nightshift_local_read on logs-*, metrics-*, traces-*.  Two gaps, both 403 on
+    # every query an investigation makes:
+    # - TEMPORARY (remove once Kibana's fix ships): logs-* misses wired streams (logs,
+    #   logs.otel.platform, ...), so the investigation works from metrics and traces alone.
+    # - Alert state: the alerting v2 episode is recorded in .rule-events and
+    #   .alert-actions.  Without them nightshift can't see the alert recover, so asked
+    #   to "mark the issue resolved if the alert has cleared" it leaves it open.
+    # The key is owned by the user who enabled nightshift (the admin, see above) and only
+    # its owner can update it, in place: same id and secret, so the connector is
+    # untouched.  Detection makes this a no-op once the role covers both, or once the
+    # key is no longer the admin's.
     _LOCAL_ES_KEY_PREFIX = "nightshift-local-elasticsearch-"
     _WIRED_STREAM_PROBE = "logs.otel.platform"
+    _ALERT_STATE_INDICES = {".rule-events": ".rule-events*", ".alert-actions": ".alert-actions*"}
 
     def _widen_local_es_key(
         self, client: httpx.Client, configured: list[str], errors: list[str]
     ) -> None:
-        """[serverless] Let the Local Elasticsearch key read wired streams, if it can't yet."""
+        """[serverless] Let the Local Elasticsearch key read wired streams and alert state."""
         from fnmatch import fnmatchcase
 
-        ids = self._local_es_connector_ids(client) or []
+        ids = self._local_es_connector_ids(client)
+        if ids is None:
+            logger.warning("Could not list connectors; the local Elasticsearch key was not checked")
+            errors.append("nightshift local Elasticsearch key not checked (could not list connectors)")
+            return
+        if not ids:
+            # _ensure_local_es_connector reports the missing connector; say why nothing was widened.
+            logger.warning("No local Elasticsearch connector; its key was not checked")
+            return
         auth = self._admin_basic_auth()
         for connector_id in ids:
             name = f"{self._LOCAL_ES_KEY_PREFIX}{connector_id}"
@@ -558,34 +571,56 @@ class PlatformMixin:
                 detail = f"HTTP {resp.status_code}" if resp.status_code >= 300 else "not found"
                 logger.warning("Could not read the %s key: %s", name, detail)
                 errors.append(f"nightshift local Elasticsearch key ({detail}); "
-                              "investigations may not read wired streams")
+                              "investigations may not read wired streams or alert state")
                 continue
             for key in keys:
                 descriptors = key.get("role_descriptors") or {}
                 patterns = [n for rd in descriptors.values()
                             for ip in rd.get("indices", []) for n in ip.get("names", [])]
-                if any(fnmatchcase(self._WIRED_STREAM_PROBE, n) for n in patterns):
-                    continue  # already reads wired streams (Kibana's fix, or done before)
+                needs_wired = not any(fnmatchcase(self._WIRED_STREAM_PROBE, n) for n in patterns)
+                missing_alert = [pat for probe, pat in self._ALERT_STATE_INDICES.items()
+                                 if not any(fnmatchcase(probe, n) for n in patterns)]
+                if not needs_wired and not missing_alert:
+                    continue  # already reads both (Kibana's fix, or done before)
+                gaps = (["wired streams (logs.*)"] if needs_wired else []) + (
+                    [f"alert state ({', '.join(missing_alert)})"] if missing_alert else [])
                 owner = key.get("username")
                 if auth is None or owner != os.getenv("ELASTICSEARCH_USERNAME", "").strip():
-                    errors.append("nightshift local Elasticsearch key cannot read wired streams "
-                                  "(logs.*); no admin credentials, or not the admin's key")
+                    # Only the owner can update a key.  Seen on Instruqt when the preset's
+                    # start_serverless.sh --enable-nightshift made the connector: its key is
+                    # owned by a service identity, so investigations get 403 on every log query.
+                    why = "no admin credentials" if auth is None else f"owned by {owner!r}, not the admin"
+                    logger.warning("The %s key cannot read %s and can't be widened: %s",
+                                   name, " or ".join(gaps), why)
+                    errors.append(f"nightshift local Elasticsearch key cannot read "
+                                  f"{' or '.join(gaps)}; {why}")
                     continue
-                # Change only the logs-* name: every other role, index entry, pattern,
-                # privilege and field is sent back as Kibana made it, so patterns Kibana
-                # adds later are kept.  transient_metadata is response-only.
+                # Change only the logs-* name and add one index entry for the alert state:
+                # every other role, index entry, pattern, privilege and field is sent back
+                # as Kibana made it, so patterns Kibana adds later are kept.
+                # transient_metadata is response-only.
                 widened = {}
                 for role, rd in descriptors.items():
                     rd = {k: v for k, v in rd.items() if k != "transient_metadata"}
                     rd["indices"] = [
                         {**ip, "names": [("logs*" if n == "logs-*" else n) for n in ip["names"]]}
-                        if "logs-*" in ip.get("names", []) else ip
+                        if needs_wired and "logs-*" in ip.get("names", []) else ip
                         for ip in rd.get("indices", [])
                     ]
                     widened[role] = rd
-                if widened == {r: {k: v for k, v in rd.items() if k != "transient_metadata"}
-                               for r, rd in descriptors.items()}:
-                    logger.info("%s cannot read wired streams but has no logs-* to widen; left as is", name)
+                original = {r: {k: v for k, v in rd.items() if k != "transient_metadata"}
+                            for r, rd in descriptors.items()}
+                wired_done = needs_wired and widened != original
+                if needs_wired and not wired_done:
+                    logger.info("%s cannot read wired streams but has no logs-* to widen", name)
+                if missing_alert and widened:
+                    role = next(iter(widened))
+                    widened[role]["indices"] = [*widened[role].get("indices", []), {
+                        "names": missing_alert, "privileges": ["read", "view_index_metadata"],
+                        "allow_restricted_indices": False,
+                    }]
+                if widened == original:
+                    logger.info("%s: nothing to widen; left as is", name)
                     continue
                 upd = client.put(
                     f"{self.elastic_url}/_security/api_key/{key['id']}",
@@ -593,9 +628,14 @@ class PlatformMixin:
                     json={"role_descriptors": widened},
                 )
                 if upd.status_code < 300 and upd.json().get("updated") is not False:
-                    logger.info("serverless: nightshift local Elasticsearch key can now read "
-                                "wired streams (logs-* -> logs*)")
-                    configured.append("Nightshift local Elasticsearch key reads wired streams")
+                    if wired_done:
+                        logger.info("serverless: nightshift local Elasticsearch key can now read "
+                                    "wired streams (logs-* -> logs*)")
+                        configured.append("Nightshift local Elasticsearch key reads wired streams")
+                    if missing_alert:
+                        logger.info("serverless: nightshift local Elasticsearch key can now read "
+                                    "alert state (%s)", ", ".join(missing_alert))
+                        configured.append("Nightshift local Elasticsearch key reads alert state")
                 else:
                     logger.warning("Widening the %s key failed: HTTP %s %s",
                                    name, upd.status_code, upd.text[:300])
@@ -653,8 +693,10 @@ class PlatformMixin:
             if not st.get("serviceAccountsEnabled", True):
                 return
             if st.get("installed") and st.get("enabled") and st.get("bound"):
-                # Already enabled, e.g. by the Instruqt preset, which enables with an
-                # API key and so leaves out the local Elasticsearch connector.
+                # Already enabled by someone else.  Enabled with an API key, Kibana leaves
+                # out the local Elasticsearch connector (repaired here); enabled by another
+                # identity, the connector's key is not the admin's and can't be widened
+                # (_widen_local_es_key reports it).  The Instruqt track lets the app enable.
                 self._ensure_local_es_connector(client, configured, errors, repair=True)
                 return
 
