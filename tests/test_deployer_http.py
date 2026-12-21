@@ -731,9 +731,13 @@ def test_rejected_admin_falls_back_to_the_api_key(monkeypatch):
     assert len(errors) == 1 and "local Elasticsearch connector missing" in errors[0]
 
 
-# ── TEMPORARY: widen the Local Elasticsearch key to wired streams ───────────
-# Kibana gives the key logs-*, which misses logs.otel.platform; remove these tests
-# with _widen_local_es_key once Kibana's fix ships.
+# ── Widen the Local Elasticsearch key to wired streams and alert state ──────
+# Kibana gives the key logs-*, which misses logs.otel.platform (TEMPORARY: drop that
+# half once Kibana's fix ships), and nothing on the alerting v2 indices.
+
+_ALERT_ENTRY = {"names": [".rule-events*", ".alert-actions*"],
+                "privileges": ["read", "view_index_metadata"], "allow_restricted_indices": False}
+_ALERT_NAMES = (".rule-events*", ".alert-actions*")
 
 def _key_host(seen, *, names=("logs-*", "metrics-*", "traces-*"), owner="admin", put_status=200,
               descriptors=None):
@@ -783,14 +787,44 @@ def test_local_es_key_widened_to_wired_streams_as_admin(monkeypatch):
     role = json.loads(put.content)["role_descriptors"]["nightshift_local_read"]
     assert role["indices"][0]["names"] == ["logs*", "metrics-*", "traces-*"]
     assert role["indices"][0]["privileges"] == ["read", "view_index_metadata"]
+    assert role["indices"][1] == _ALERT_ENTRY
     assert "transient_metadata" not in role
-    assert configured == ["Nightshift local Elasticsearch key reads wired streams"] and errors == []
+    assert configured == ["Nightshift local Elasticsearch key reads wired streams",
+                          "Nightshift local Elasticsearch key reads alert state"] and errors == []
+
+
+def test_local_es_key_already_wired_gets_only_alert_state(monkeypatch):
+    # The deployments widened before alert state was added: logs* stays, one entry is added.
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, transport = _key_host(seen, names=("logs*", "metrics-*", "traces-*"))
+    configured: list[str] = []
+    errors: list[str] = []
+    with httpx.Client(transport=transport) as client:
+        host._widen_local_es_key(client, configured, errors)
+    [put] = _key_puts(seen)
+    role = json.loads(put.content)["role_descriptors"]["nightshift_local_read"]
+    assert role["indices"][0]["names"] == ["logs*", "metrics-*", "traces-*"]
+    assert role["indices"][1] == _ALERT_ENTRY
+    assert configured == ["Nightshift local Elasticsearch key reads alert state"] and errors == []
+
+
+def test_local_es_key_adds_only_the_missing_alert_index(monkeypatch):
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, transport = _key_host(seen, names=("logs*", ".rule-events*"))
+    with httpx.Client(transport=transport) as client:
+        host._widen_local_es_key(client, [], [])
+    [put] = _key_puts(seen)
+    role = json.loads(put.content)["role_descriptors"]["nightshift_local_read"]
+    assert role["indices"][1]["names"] == [".alert-actions*"]
 
 
 def test_local_es_key_left_alone_once_it_reads_wired_streams(monkeypatch):
-    # Kibana's fix (or an earlier deploy) already covers logs.otel.platform: no-op.
+    # Kibana's fix (or an earlier deploy) already covers logs.otel.platform and alert state: no-op.
     _admin_env(monkeypatch)
-    for names in (("logs*", "metrics-*", "traces-*"), ("logs-*", "logs.*", "metrics-*")):
+    for names in (("logs*", "metrics-*", "traces-*", *_ALERT_NAMES),
+                  ("logs-*", "logs.*", "metrics-*", ".rule-events", ".alert-actions*")):
         seen: list[httpx.Request] = []
         host, transport = _key_host(seen, names=names)
         configured: list[str] = []
@@ -809,6 +843,52 @@ def test_local_es_key_of_another_owner_is_reported_not_touched(monkeypatch):
         host._widen_local_es_key(client, [], errors)
     assert not _key_puts(seen)
     assert errors and "cannot read wired streams" in errors[0]
+    assert "owned by '_nightshift_service', not the admin" in errors[0]
+
+
+def test_local_es_key_of_another_owner_is_logged(monkeypatch, caplog):
+    # Was silent: Instruqt's preset-made key failed every log query with nothing in the app log.
+    _admin_env(monkeypatch)
+    host, transport = _key_host([], owner="m55_service")
+    with caplog.at_level("WARNING"), httpx.Client(transport=transport) as client:
+        host._widen_local_es_key(client, [], [])
+    assert any("can't be widened" in r.getMessage() and "m55_service" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_local_es_key_unlistable_connectors_is_an_error(monkeypatch):
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, inner = _key_host(seen)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/actions/connectors":
+            return httpx.Response(403, json={})  # not retried
+        return inner.handle_request(request)
+
+    errors: list[str] = []
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        host._widen_local_es_key(client, [], errors)
+    assert not _key_puts(seen)
+    assert errors == ["nightshift local Elasticsearch key not checked (could not list connectors)"]
+
+
+def test_local_es_key_without_connector_is_logged_not_an_error(monkeypatch, caplog):
+    # _ensure_local_es_connector reports the missing connector; this only says why nothing ran.
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, inner = _key_host(seen)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/actions/connectors":
+            return httpx.Response(200, json=[])
+        return inner.handle_request(request)
+
+    errors: list[str] = []
+    with caplog.at_level("WARNING"), httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        host._widen_local_es_key(client, [], errors)
+    assert errors == [] and not _key_puts(seen)
+    assert any("No local Elasticsearch connector" in r.getMessage() for r in caplog.records)
 
 
 def test_local_es_key_without_admin_is_reported_not_touched(monkeypatch):
@@ -857,18 +937,33 @@ def test_local_es_key_widening_changes_only_the_logs_name(monkeypatch):
     expected = json.loads(json.dumps(descriptors))
     del expected["nightshift_local_read"]["transient_metadata"]
     expected["nightshift_local_read"]["indices"][0]["names"] = ["traces-*", "logs*", "apm-*", "metrics-*"]
+    expected["nightshift_local_read"]["indices"].append(_ALERT_ENTRY)
     assert sent == expected
 
 
 def test_local_es_key_without_logs_pattern_is_not_updated(monkeypatch):
     _admin_env(monkeypatch)
     seen: list[httpx.Request] = []
-    host, transport = _key_host(seen, names=("logs-generic-*", "metrics-*"))
+    host, transport = _key_host(seen, names=("logs-generic-*", "metrics-*", *_ALERT_NAMES))
     configured: list[str] = []
     errors: list[str] = []
     with httpx.Client(transport=transport) as client:
         host._widen_local_es_key(client, configured, errors)
     assert not _key_puts(seen) and configured == [] and errors == []
+
+
+def test_local_es_key_without_logs_pattern_still_gets_alert_state(monkeypatch):
+    _admin_env(monkeypatch)
+    seen: list[httpx.Request] = []
+    host, transport = _key_host(seen, names=("logs-generic-*", "metrics-*"))
+    configured: list[str] = []
+    with httpx.Client(transport=transport) as client:
+        host._widen_local_es_key(client, configured, [])
+    [put] = _key_puts(seen)
+    role = json.loads(put.content)["role_descriptors"]["nightshift_local_read"]
+    assert role["indices"][0]["names"] == ["logs-generic-*", "metrics-*"]
+    assert role["indices"][1] == _ALERT_ENTRY
+    assert configured == ["Nightshift local Elasticsearch key reads alert state"]
 
 
 def test_local_es_key_is_looked_up_as_the_admin(monkeypatch):
